@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access, chmod, type FileHandle, open, realpath, symlink } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -144,7 +144,7 @@ afterEach(async () => {
 		} catch {}
 	}
 	for (const dir of tempDirs.splice(0)) await removeTempDir(dir);
-}, 15_000);
+});
 
 describe("NodeExecutionEnv filesystem", () => {
 	it("reads, writes, lists, and removes files and directories", async () => {
@@ -359,6 +359,7 @@ describe("NodeExecutionEnv filesystem", () => {
 			env.appendFile("file.txt", " world", context),
 			env.truncateFile("file.txt", 1, context),
 			env.flushFile("file.txt", context),
+			env.flushDir(".", context),
 			env.renameFile("file.txt", "renamed.txt", context),
 			env.fileInfo("file.txt", context),
 			env.listDir(".", context),
@@ -374,6 +375,27 @@ describe("NodeExecutionEnv filesystem", () => {
 		}
 		expect(getOrThrow(await env.readTextFile("file.txt", BACKGROUND_CONTEXT))).toBe("hello");
 		expect(getOrThrow(await env.listDir(".", BACKGROUND_CONTEXT)).map((entry) => entry.name)).toEqual(["file.txt"]);
+	});
+
+	// https://github.com/earendil-works/pi/issues/13228
+	it("finishes a write aborted after it emptied the file", async () => {
+		const root = createTempDir();
+		const env = new NodeExecutionEnv({ cwd: root });
+		const file = join(root, "file.txt");
+		writeFileSync(file, "old");
+		// Far over 512 KiB: Node 26 writes less than that in one step an abort cannot interrupt.
+		const content = Buffer.alloc(32 * 1024 * 1024, "n");
+		const controller = new AbortController();
+		const writing = env.writeFile("file.txt", content, withAbortSignal(controller.signal, BACKGROUND_CONTEXT));
+		let settled = false;
+		void writing.then(() => {
+			settled = true;
+		});
+		while (!settled && statSync(file).size === 3) await new Promise((resolve) => setImmediate(resolve));
+		controller.abort();
+
+		expect(await writing).toEqual({ ok: true, value: undefined });
+		expect(readFileSync(file).equals(content)).toBe(true);
 	});
 
 	it("truncates and extends files to exact byte sizes", async () => {
@@ -429,6 +451,49 @@ describe("NodeExecutionEnv filesystem", () => {
 		expect(await env.flushFile("dir", BACKGROUND_CONTEXT)).toMatchObject({
 			ok: false,
 			error: { code: "is_directory" },
+		});
+	});
+
+	it("flushes a directory, and refuses a file and a missing path", async () => {
+		const root = createTempDir();
+		const env = new NodeExecutionEnv({ cwd: root });
+		getOrThrow(await env.createDir("dir", undefined, BACKGROUND_CONTEXT));
+		getOrThrow(await env.writeFile("dir/file.txt", "durable", BACKGROUND_CONTEXT));
+		const prototype = await fileHandlePrototype(join(root, "dir", "file.txt"));
+		const originalSync = prototype.sync;
+		const synced: FileHandle[] = [];
+		const kinds: string[] = [];
+		const sync = vi.spyOn(prototype, "sync").mockImplementation(async function (this: FileHandle) {
+			synced.push(this);
+			kinds.push((await this.stat()).isDirectory() ? "directory" : "file");
+			return Reflect.apply(originalSync, this, []);
+		});
+		try {
+			getOrThrow(await env.flushDir("dir", BACKGROUND_CONTEXT));
+			// Synced through the directory's own handle, closed afterwards.
+			expect(kinds).toEqual(["directory"]);
+			expect(synced[0]?.fd).toBe(-1);
+		} finally {
+			sync.mockRestore();
+		}
+		expect(await env.flushDir("dir/file.txt", BACKGROUND_CONTEXT)).toMatchObject({
+			ok: false,
+			error: { code: "not_directory", path: join(root, "dir", "file.txt") },
+		});
+		expect(await env.flushDir("missing", BACKGROUND_CONTEXT)).toMatchObject({
+			ok: false,
+			error: { code: "not_found", path: join(root, "missing") },
+		});
+	});
+
+	it.skipIf(process.platform === "win32")("refuses a FIFO in flushDir at once instead of blocking on it", async () => {
+		const root = createTempDir();
+		const env = new NodeExecutionEnv({ cwd: root });
+		execFileSync("mkfifo", [join(root, "pipe")]);
+		// Opening the path before checking its kind would block on a FIFO.
+		expect(await env.flushDir("pipe", BACKGROUND_CONTEXT)).toMatchObject({
+			ok: false,
+			error: { code: "not_directory" },
 		});
 	});
 
@@ -708,6 +773,38 @@ describe("NodeExecutionEnv shell", () => {
 		}
 	});
 
+	// #12340: Git Bash cuts quoted arguments after about 8 KB and splits unquoted ones at newlines.
+	it.skipIf(process.platform === "win32" && !existsSync(`${process.env.ProgramFiles}\\Git\\bin\\bash.exe`))(
+		"passes Windows bash commands in an environment variable",
+		async () => {
+			const root = createTempDir();
+			let shellPath = `${process.env.ProgramFiles}\\Git\\bin\\bash.exe`;
+			const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+			if (process.platform !== "win32") {
+				shellPath = join(root, "bash.exe");
+				getOrThrow(
+					await new NodeExecutionEnv({ cwd: root }).writeFile(
+						shellPath,
+						'#!/bin/sh\nprintf \'args:%s\\n\' "$1" >&2\nexec /bin/bash "$@"\n',
+						BACKGROUND_CONTEXT,
+					),
+				);
+				await chmod(shellPath, 0o755);
+				Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			}
+			try {
+				const bashEnv = new NodeExecutionEnv({ cwd: root, shellPath });
+				const command = `printf 'START\\n'; # ${"a ".repeat(10_000)}\ntrue\nprintf '%s\\n' "\${PI_BASH_COMMAND-unset}" DONE`;
+				const collected = await collectShellOutput(bashEnv, command, { inheritEnv: false }, BACKGROUND_CONTEXT);
+				const result = getOrThrow(collected.result);
+				expect(collected.output.replace(/^args:.*\n/m, "")).toBe("START\nunset\nDONE\n");
+				expect(result.exitCode).toBe(0);
+			} finally {
+				if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+			}
+		},
+	);
+
 	it.skipIf(process.platform !== "win32")(
 		"settles after the shell exits when a detached descendant retains inherited stdio",
 		async () => {
@@ -745,7 +842,7 @@ describe("NodeExecutionEnv shell", () => {
 			await env.cleanup(BACKGROUND_CONTEXT);
 		}
 		await expect(withTimeout(execution, 3000)).resolves.toMatchObject({ ok: true });
-	}, 20_000);
+	});
 
 	it("streams combined stdout and stderr", async () => {
 		const root = createTempDir();
@@ -801,8 +898,27 @@ describe("NodeExecutionEnv shell", () => {
 		const env = new NodeExecutionEnv({ cwd: root });
 		const result = await env.exec("sleep 5", { timeout: 0.01 }, BACKGROUND_CONTEXT);
 		expect(result.ok).toBe(false);
-		if (!result.ok) expect(result.error).toMatchObject({ code: "timeout" });
+		if (!result.ok) {
+			expect(result.error).toMatchObject({ code: "timeout" });
+			expect(result.error.exited).toBeUndefined();
+		}
 	});
+
+	// Regression test for https://github.com/earendil-works/pi/issues/11613. Unix only: on Windows the timeout cannot
+	// kill what the shell left running once the shell is gone, so the call would wait until its output pauses.
+	it.skipIf(process.platform === "win32")(
+		"gives the exit code and run time of a process that exited before a timeout its background output reached",
+		async () => {
+			const env = new NodeExecutionEnv({ cwd: createTempDir() });
+			const ticker = `"${process.execPath}" -e "setInterval(() => console.log('tick'), 20)"`;
+			const result = await env.exec(`${ticker} & sleep 0.2; exit 3`, { timeout: 1 }, BACKGROUND_CONTEXT);
+			expect(result).toMatchObject({ ok: false, error: { code: "timeout", exited: { exitCode: 3 } } });
+			const afterMs = result.ok ? undefined : result.error.exited?.afterMs;
+			// Below the sleep: the shell already runs while spawn() returns, and the clock starts after that.
+			expect(afterMs).toBeGreaterThanOrEqual(100);
+			expect(afterMs).toBeLessThan(1000);
+		},
+	);
 
 	it("rejects invalid timeouts before spawning", async () => {
 		const root = createTempDir();

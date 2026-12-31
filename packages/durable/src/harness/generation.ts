@@ -31,22 +31,24 @@ import type {
 	TypedEntry,
 } from "../types.ts";
 import { addTools, agentHooks, sectionExtension } from "./agent.ts";
-import { compactionPolicy, createCompaction, estimateContext, selectCut } from "./compaction.ts";
+import { CompactionTask, compactionPolicy, createCompaction, estimateContext, selectCut } from "./compaction.ts";
 import { applyBoundary, type Boundary, hasQueuedReset, prepareBoundary, withdrawQueuedInputs } from "./inbox.ts";
 import {
+	answerOf,
 	cutOffCount,
 	cutOffTooOften,
 	endRun,
 	LiveDoc,
 	type LiveState,
 	PROGRESS_COMMIT,
-	type RunEnd,
+	type RunSettlement,
 	salvageable,
 	type ToolSlot,
 } from "./live.ts";
 import { PartialChanges, type PartialMessage } from "./partial-changes.ts";
-import { planSystemEntries, renderSections, replaySections } from "./prompt.ts";
+import { planSystemEntry, renderSections, replaySections } from "./prompt.ts";
 import { ensureProviderSessionId } from "./provider.ts";
+import { conversationTail } from "./run-ends.ts";
 import { endedByCrashes } from "./scheduler.ts";
 import { appendToolResult, harnessError, ToolTask, type ToolTaskResult } from "./tool.ts";
 import type {
@@ -194,7 +196,7 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 	}),
 	phases: {
 		/**
-		 * Render the system prompt and tool loadout and append the positional `pi.system` entries they need, then move to
+		 * Render the system prompt and tool loadout and append the positional `pi.system` entry they need, then move to
 		 * `request`. The agent and settings resolved here are fixed for this request. Only the Harness writes model
 		 * context to a busy conversation, so the context read here is still current at the commit; display-only entries
 		 * may land meanwhile.
@@ -248,12 +250,12 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 					}),
 				context,
 			);
-			const entries = planSystemEntries(view, desired, agent.tools, runtime.now());
+			const entry = planSystemEntry(view, desired, agent.tools, runtime.now());
 			const threshold =
 				compacted === undefined
 					? thresholdCompaction(
 							view,
-							entries,
+							entry,
 							resolved.contextWindow,
 							compactionPolicy(settings, model, agent.compaction),
 						)
@@ -270,7 +272,7 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 			await runtime.commit(async (tx) => {
 				// The context ends in a message the model answers, so the conversation has an entry.
 				let cutoff = (await tx.latestEntryId(conversationId))!;
-				for (const entry of entries) cutoff = (await tx.appendEntry(SystemEntry, conversationId, entry)).id;
+				if (entry !== undefined) cutoff = (await tx.appendEntry(SystemEntry, conversationId, entry)).id;
 				// Checked in this commit, so a compaction admitted during preparation counts.
 				if (threshold === "background" && (await tx.doc(LiveDoc, conversationId)).compactions === undefined) {
 					await createCompaction(tx, conversationId, { reason: "threshold" });
@@ -389,26 +391,33 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 		 */
 		finish: async (task, runtime, context) => {
 			const { run } = task.state.checkpoint;
-			if (cutOffTooOften(task, runtime)) return endAnsweredCutOff(runtime, task, run.answer, context);
+			if (cutOffTooOften(task, runtime)) return endAnsweredCutOff(runtime, task, run, context);
 			const prepared: PreparedTask[] = [];
 			await runtime.hooks.each("afterRun", async (hook) => {
 				const asked = await hook(run, runtime, context);
 				if (asked !== undefined) prepareHookTasks(runtime, asked.tasks, prepared);
 			});
-			if (prepared.length === 0) return endAnsweredRun(runtime, run.answer, context);
+			if (prepared.length === 0) return endAnsweredRun(runtime, run, context);
 			await runtime.commit(async (tx): Promise<Next> => {
 				const tasks = await createHookTasks(tx, runtime, prepared);
 				const live = await tx.doc(LiveDoc, runtime.conversationId);
-				if (live.run?.taskId === runtime.taskId && live.run.afterRun !== undefined) live.run.afterRun.tasks = tasks;
+				if (live.run?.taskId === runtime.taskId && live.run.afterRun !== undefined) {
+					live.run.afterRun.tasks = tasks;
+					// A run held by an earlier version stored no summary; `drain`'s checkpoint keeps only the answer.
+					live.run.afterRun.summary ??= run;
+				}
 				const checkpoint = { phase: "drain", answer: run.answer, tasks } as const;
 				return { status: "waiting", checkpoint, on: tasks, policy: "allSettled" };
 			}, context);
 		},
-		/** The after-run tasks are terminal, whatever their outcomes: end the run. */
+		/**
+		 * The after-run tasks are terminal, whatever their outcomes: end the run. It reports the summary `pi.live` holds;
+		 * the checkpoint's answer is the fallback for a run held by an earlier version without one (`answerOf()`).
+		 */
 		drain: async (task, runtime, context) => {
-			const { answer } = task.state.checkpoint;
-			if (cutOffTooOften(task, runtime)) return endAnsweredCutOff(runtime, task, answer, context);
-			return endAnsweredRun(runtime, answer, context);
+			const fallback = plainAnswer(task.state.checkpoint.answer);
+			if (cutOffTooOften(task, runtime)) return endAnsweredCutOff(runtime, task, fallback, context);
+			return endAnsweredRun(runtime, fallback, context);
 		},
 		/** The `afterTools` tasks are terminal: end the round, the run too when one asked to terminate. */
 		afterTools: async (task, runtime, context) => {
@@ -438,7 +447,7 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 		yield: async (task, runtime, context) => {
 			const { answer, tasks } = task.state.checkpoint;
 			// The run answered: the limit ends it with the answer.
-			if (cutOffTooOften(task, runtime)) return endAnsweredCutOff(runtime, task, answer, context);
+			if (cutOffTooOften(task, runtime)) return endAnsweredCutOff(runtime, task, plainAnswer(answer), context);
 			const outcomes = await runtime.outcomes(tasks, context);
 			const continuation = outcomes.map(yieldContinuation).find((input) => input !== undefined);
 			const afterRun = await asksAfterRun(runtime, context);
@@ -472,15 +481,18 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 					: harnessError("aborted", `Tool ${call.name} was aborted`);
 				await appendToolResult(tx, conversationId, call, result, { timestamp: runtime.now() });
 			}
-			// In `finish` and `drain` the run answered already: it ends without a failure, its inputs stay `done`. In
-			// `yield` it answered too, and its inputs settle `done` with that answer.
-			endRun(
+			// In `finish`, `drain`, and `yield` the run answered already: it ends with that answer, without a failure, its
+			// inputs `done` (settled with the answer in `yield`).
+			const run = live.run?.taskId === runtime.taskId ? live.run : undefined;
+			const answered = answerOf(run, checkpointAnswer(checkpoint));
+			await endRun(
 				tx,
 				live,
+				conversationId,
 				runtime.taskId,
-				checkpoint.phase === "yield"
-					? { status: "done", answer: checkpoint.answer }
-					: { status: "unanswered", reason: "aborted" },
+				answered === undefined
+					? { status: "unanswered", reason: "aborted" }
+					: { status: "done", ...answered, cut: "aborted" },
 			);
 			return { status: "terminal", outcome: { status: "aborted" } };
 		}, context);
@@ -517,19 +529,17 @@ function createToolTask(
 /**
  * Which threshold compaction preparation starts before its request (spec §8.3): `blocking` above
  * `contextWindow - reserveTokens`, `background` above the background threshold, and only when range selection finds a
- * cut. The caller starts a background one only while no compaction is listed.
+ * cut, counting the `pi.system` entry preparation is about to append (`planned`). The caller starts a background one
+ * only while no compaction is listed.
  */
 function thresholdCompaction(
 	view: ContextView,
-	planned: readonly { readonly model?: readonly Message[] }[],
+	planned: { readonly model?: readonly Message[] } | undefined,
 	contextWindow: number,
 	policy: CompactionPolicy,
 ): "blocking" | "background" | undefined {
 	if (!policy.enabled || contextWindow <= 0) return undefined;
-	const tokens = estimateContext(
-		view,
-		planned.flatMap((entry) => entry.model ?? []),
-	);
+	const tokens = estimateContext(view, planned?.model ?? []);
 	const blocking = contextWindow - policy.reserveTokens;
 	const background = blocking - policy.backgroundTokens;
 	const over =
@@ -577,7 +587,8 @@ async function interrupted(
 	const { attempt, compacted } = checkpoint;
 	const policy = runtime.settings.retry;
 	const retry = policy.enabled && attempt <= policy.maxRetries;
-	const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
+	const from = runtime.now();
+	const until = retry ? from + retryDelayMs(policy, attempt) : 0;
 	const polled = checkpoint.phase === "poll" ? checkpoint : undefined;
 	const text =
 		polled === undefined
@@ -591,7 +602,7 @@ async function interrupted(
 		const live = await tx.doc(LiveDoc, runtime.conversationId);
 		await convertPartial(tx, live, runtime.conversationId);
 		if (failure === undefined) {
-			live.generation = { attempt, retry: { at: until, error: text } };
+			live.generation = { attempt, retry: { from, at: until, error: text } };
 			const poll =
 				polled === undefined
 					? {}
@@ -715,10 +726,10 @@ async function endFailedRun(
 	runtime: Runtime,
 	live: Draft<LiveState>,
 	failure: Failure,
-	end: Extract<RunEnd, { status: "unanswered" }>,
+	end: Extract<RunSettlement, { status: "unanswered" }>,
 ): Promise<void> {
 	const conversationId = runtime.conversationId;
-	endRun(tx, live, runtime.taskId, end);
+	await endRun(tx, live, conversationId, runtime.taskId, end);
 	if (failure.policy === "withdraw") await withdrawQueuedInputs(tx, conversationId, "run_failed");
 	if (failure.boundary === undefined) return;
 	const { users, first } = await applyBoundary(tx, failure.boundary, "final", runtime.now());
@@ -898,14 +909,15 @@ async function classify(
 		isRetryableAssistantError(message) &&
 		policy.enabled &&
 		attempt <= policy.maxRetries;
-	const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
+	const from = runtime.now();
+	const until = retry ? from + retryDelayMs(policy, attempt) : 0;
 	await runtime.commit(async (tx): Promise<Next> => {
 		// Read before the first table write; only a failure uses it.
 		const failure = retry ? undefined : await prepareFailure(tx, runtime);
 		const live = await tx.doc(LiveDoc, conversationId);
 		await appendAssistant(tx, conversationId, message);
 		if (failure === undefined) {
-			live.generation = { attempt, retry: { at: until, error: message.errorMessage ?? "" } };
+			live.generation = { attempt, retry: { from, at: until, error: message.errorMessage ?? "" } };
 			const checkpoint = {
 				phase: "retry",
 				attempt,
@@ -939,7 +951,7 @@ async function answer(runtime: Runtime, message: AssistantMessage, context: Cont
 		const decision = await hook(message, runtime, context);
 		if (decision === undefined) return;
 		decided = true;
-		if ("tasks" in decision) prepareHookTasks(runtime, decision.tasks, prepared);
+		if (decision.kind === "tasks") prepareHookTasks(runtime, decision.tasks, prepared);
 		else continuation = decision.continue;
 	});
 	const conversationId = runtime.conversationId;
@@ -996,7 +1008,7 @@ async function concludeAnswer(
 		delete live.generation;
 		return result;
 	}
-	endRun(tx, live, runtime.taskId, { status: "done", answer });
+	await endRun(tx, live, conversationId, runtime.taskId, { status: "done", ...plainAnswer(answer) });
 	if (users.length > 0) await startRun(tx, conversationId, live, { inputs: users, first });
 	return result;
 }
@@ -1034,8 +1046,33 @@ function isRecord(value: unknown): value is { readonly [key: string]: unknown } 
 
 /** Whether the phase's agent selects an `afterRun` hook, so a run that answers waits for its tasks (spec §8.3). */
 async function asksAfterRun(runtime: Runtime, context: Context): Promise<boolean> {
-	const hooks = agentHooks(await runtime.agent(context), GenerationTask.definition.name);
+	const hooks = agentHooks((await runtime.agent(context)).extensions, GenerationTask.definition.name);
 	return hooks.some(({ handlers }) => typeof (handlers as Partial<GenerationHooks>).afterRun === "function");
+}
+
+/** How a run answered, as its end reports it (`RunSummary` without its first entry). */
+export type Answered = Omit<RunSummary, "first">;
+
+/** A final answer: itself the run's last entry. */
+export function plainAnswer(answer: EntryId): Answered {
+	return { reason: "answer", answer, last: answer };
+}
+
+/**
+ * How the run answered, by a checkpoint of a generation that answered and waits for after-answer work (`finish`,
+ * `drain`, `yield`); `undefined` at any other phase. `drain` and `yield` keep only the answer: a held run's summary is
+ * in `pi.live` (`LiveRun.afterRun.summary`), which `answerOf()` prefers, so this is its fallback.
+ */
+export function checkpointAnswer(checkpoint: GenerationCheckpoint): Answered | undefined {
+	switch (checkpoint.phase) {
+		case "finish":
+			return checkpoint.run;
+		case "drain":
+		case "yield":
+			return plainAnswer(checkpoint.answer);
+		default:
+			return undefined;
+	}
 }
 
 /**
@@ -1047,13 +1084,14 @@ function holdRun(tx: Tx, live: Draft<LiveState>, runtime: Runtime, end: Omit<Run
 	const run = live.run;
 	if (run?.taskId !== runtime.taskId) return undefined;
 	for (const id of run.inputs) tx.settleSubmission(id, { status: "done", answer: end.answer });
+	// A run started before `first` was recorded has its answer as its first entry.
+	const summary: RunSummary = { ...end, first: run.first ?? end.answer };
 	run.inputs = [];
-	run.afterRun = {};
+	// Kept for the run's end, which reports how it answered whichever way it ends (`RunEnd`).
+	run.afterRun = { summary };
 	delete live.generation;
 	delete live.tools;
 	delete live.nestedTools;
-	// A run started before `first` was recorded has its answer as its first entry.
-	const summary: RunSummary = { ...end, first: run.first ?? end.answer };
 	return { status: "running", checkpoint: { phase: "finish", run: summary } };
 }
 
@@ -1072,9 +1110,12 @@ function prepareHookTasks(runtime: Runtime, requests: readonly HookTask[], prepa
 	for (const request of requests) {
 		try {
 			const name = request.task.definition.name;
-			if (name.startsWith("pi.")) throw new Error(`A hook cannot start the built-in task ${name}`);
 			const installed = runtime.registry.task(name);
 			if (installed === undefined) throw new Error(`Task ${name} is not installed`);
+			// The registry holds the built-ins (`BUILTIN_TASKS`, which imports this module) as they are defined.
+			if (installed === GenerationTask || installed === ToolTask || installed === CompactionTask) {
+				throw new Error(`A hook cannot start the built-in task ${name}`);
+			}
 			const input = copyJson(request.input, { omitUndefinedProperties: true });
 			// The registry erases definitions; an installed one is a task definition of its kind.
 			const definition = installed.definition as PreparedTask["task"]["definition"];
@@ -1104,15 +1145,16 @@ async function createHookTasks(tx: Tx, runtime: Runtime, prepared: readonly Prep
  * Commit B of a run that answered (spec §8.3): its after-run tasks are terminal, or there were none. Place what the
  * final boundary selects, end the run, and start the next one for selected user items.
  */
-async function endAnsweredRun(runtime: Runtime, answer: EntryId, context: Context): Promise<void> {
+async function endAnsweredRun(runtime: Runtime, fallback: Answered, context: Context): Promise<void> {
 	const conversationId = runtime.conversationId;
 	await runtime.commit(async (tx): Promise<Next> => {
 		const boundary = await prepareBoundary(tx, conversationId, runtime.settings);
 		const live = await tx.doc(LiveDoc, conversationId);
+		const answered = answerOf(live.run, fallback);
 		const { users, first } = await applyBoundary(tx, boundary, "final", runtime.now());
-		endRun(tx, live, runtime.taskId, { status: "done", answer });
+		await endRun(tx, live, conversationId, runtime.taskId, { status: "done", ...answered });
 		if (users.length > 0) await startRun(tx, conversationId, live, { inputs: users, first });
-		return { status: "terminal", outcome: { status: "completed", result: { entryId: answer } } };
+		return { status: "terminal", outcome: { status: "completed", result: { entryId: answered.answer } } };
 	}, context);
 }
 
@@ -1124,13 +1166,16 @@ async function endAnsweredRun(runtime: Runtime, answer: EntryId, context: Contex
 async function endAnsweredCutOff(
 	runtime: Runtime,
 	task: { readonly restarts?: number; readonly state: { readonly checkpoint: GenerationCheckpoint } },
-	answer: EntryId,
+	fallback: Answered,
 	context: Context,
 ): Promise<void> {
 	const text = `The generation was interrupted ${cutOffCount(task)} in its ${task.state.checkpoint.phase} phase`;
 	await runtime.commit(async (tx): Promise<Next> => {
 		const live = await tx.doc(LiveDoc, runtime.conversationId);
-		endRun(tx, live, runtime.taskId, { status: "done", answer });
+		const answered = answerOf(live.run, fallback);
+		const { answer } = answered;
+		const end = { status: "done", ...answered, cut: "restart_limit" } as const;
+		await endRun(tx, live, runtime.conversationId, runtime.taskId, end);
 		const completed: Next = { status: "terminal", outcome: { status: "completed", result: { entryId: answer } } };
 		return endedByCrashes(completed, text);
 	}, context);
@@ -1292,7 +1337,12 @@ async function endToolRound(
 		if (held !== undefined) return held;
 		if (terminate) {
 			const { users, first } = await applyBoundary(tx, boundary, "final", now);
-			endRun(tx, live, runtime.taskId, { status: "done", answer: assistant });
+			await endRun(tx, live, conversationId, runtime.taskId, {
+				status: "done",
+				reason: "terminate",
+				answer: assistant,
+				last,
+			});
 			if (users.length > 0) await startRun(tx, conversationId, live, { inputs: users, first });
 		} else if (maxTurns !== undefined && turns >= maxTurns) {
 			// The turn limit ends the run like a failure: `afterFailedRun` decides the queued items, and a continue resumes
@@ -1305,10 +1355,16 @@ async function endToolRound(
 				detail: turns === 1 ? "1 turn" : `${turns} turns`,
 			});
 		} else {
+			// The run's last entry, should a queued reset end it: read before the boundary places the reset and what follows.
+			const tail = hasQueuedReset(boundary.inbox.items) ? await conversationTail(tx, conversationId) : undefined;
 			const { users, first, reset } = await applyBoundary(tx, boundary, "postTools", now);
 			if (reset) {
 				// The queued reset cut the run's context before an answer.
-				endRun(tx, live, runtime.taskId, { status: "unanswered", reason: "reset" });
+				await endRun(tx, live, conversationId, runtime.taskId, {
+					status: "unanswered",
+					reason: "reset",
+					...(tail === undefined ? {} : { last: tail }),
+				});
 				if (users.length > 0) {
 					await startRun(tx, conversationId, live, { inputs: users, first }, { keepFailure: true });
 				}

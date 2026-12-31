@@ -46,10 +46,11 @@ import { ROOT_CONVERSATION_ID } from "../types.ts";
 import { AgentDoc, configure, createAgent, resolveAgent, resolveSettings } from "./agent.ts";
 import { createCompaction } from "./compaction.ts";
 import { readContext } from "./context.ts";
-import { InboxDoc, withdrawQueuedInputs } from "./inbox.ts";
+import { InboxDoc, withdrawAbortedInputs } from "./inbox.ts";
 import { LIMITS_RESTARTS, LiveDoc, settleSchedulerOutcome } from "./live.ts";
 import { ProviderDoc } from "./provider.ts";
 import { BUILTIN_TASKS } from "./registry.ts";
+import { followRunEnds } from "./run-ends.ts";
 import { type InvocationBinding, TaskScheduler } from "./scheduler.ts";
 import { Submissions } from "./submissions.ts";
 import { type TaskGraph, TaskGraphView, type TaskGraphWatch } from "./task-graph.ts";
@@ -62,6 +63,7 @@ import type {
 	ContextView,
 	Conversation,
 	ConversationAbortOptions,
+	ConversationAbortResult,
 	ConversationCreateOptions,
 	ConversationHandle,
 	ConversationInit,
@@ -130,12 +132,12 @@ class ConversationImpl<Tool extends ToolRegistration> implements Conversation {
 		return this.#host.harness.commitWith((tx) => configure(tx, this.id, change), context);
 	}
 
-	submit(submission: SubmissionDraft, context: Context): Promise<Submission>;
-	submit(tx: Tx, submission: SubmissionDraft): Promise<SubmissionId>;
-	submit(first: SubmissionDraft | Tx, second: Context | SubmissionDraft): Promise<Submission | SubmissionId> {
-		// The overloads pair a draft with a context, and anything else (a transaction) with a draft.
-		if ("type" in first) return this.#host.submissions.submit(this.id, first, second as Context);
-		return this.#host.submissions.admit(first, this.id, second as SubmissionDraft);
+	submit(submission: SubmissionDraft, context: Context): Promise<Submission> {
+		return this.#host.submissions.submit(this.id, submission, context);
+	}
+
+	admit(tx: Tx, submission: SubmissionDraft): Promise<SubmissionId> {
+		return this.#host.submissions.admit(tx, this.id, submission);
 	}
 
 	async compact(instructions: string | undefined, context: Context): Promise<TaskId<CompactionResult>> {
@@ -175,7 +177,7 @@ class ConversationImpl<Tool extends ToolRegistration> implements Conversation {
 		return this.#host.create({ kind: "fork", parentId: this.id, at, ownership: options.ownership }, options, context);
 	}
 
-	async abort(context: Context, options?: ConversationAbortOptions): Promise<void> {
+	async abort(context: Context, options?: ConversationAbortOptions): Promise<ConversationAbortResult> {
 		this.#host.tasks.resume();
 		return this.#host.tasks.abortConversation(this.id, options?.background === true, context);
 	}
@@ -190,8 +192,11 @@ class ConversationImpl<Tool extends ToolRegistration> implements Conversation {
 	}
 }
 
-/** Request identity of a Harness's model requests: pi-ai's defaults with provider attribution to pi. */
-export const DEFAULT_HARNESS_IDENTITY: ClientIdentity = { attribution: PI_ATTRIBUTION };
+/**
+ * Request identity of a Harness's model requests: pi-ai's defaults with `client: "pi-durable"` and provider
+ * attribution to pi.
+ */
+export const DEFAULT_HARNESS_IDENTITY: ClientIdentity = { attribution: PI_ATTRIBUTION, client: "pi-durable" };
 
 /**
  * `HarnessOptions.models` as a function with `HarnessOptions.identity` applied. A plain `Models` is wrapped once; a
@@ -238,12 +243,13 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 		this.#report = report;
 		this.#hostSettings = hostSettings;
 		const settings = () => resolveSettings(hostSettings());
+		const models = currentModels(options.models, options.identity);
 		this.#tasks = new TaskScheduler({
 			telemetry: options.telemetry,
 			session: this,
 			storage,
 			registry: options.registry,
-			models: currentModels(options.models, options.identity),
+			models,
 			agent: (id, snapshot, callContext) => this.resolveAgent(id, snapshot as RegistrySnapshot<Tool>, callContext),
 			settings,
 			env: (id, callContext) => this.buildEnv(id, callContext),
@@ -256,7 +262,7 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 			keepsAbandoned: keepsChildren,
 			gated: gatedCall,
 			settleOutcome: settleSchedulerOutcome,
-			withdrawInputs: withdrawQueuedInputs,
+			withdrawInputs: withdrawAbortedInputs,
 			conversation: async (id, binding, callContext) => {
 				const record = await this.readOnLine((line) => line.conversation(id, callContext));
 				return record === undefined ? undefined : boundConversation(id, binding, this.#submissions, this.#tasks);
@@ -265,6 +271,25 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements 
 			readOnly: options.readOnly === true,
 		});
 		this.#submissions = new Submissions(this, now, settings, () => this.#tasks.resume(), options.telemetry);
+		followRunEnds(
+			{
+				documents: this,
+				entry: async (conversationId, id, callContext) =>
+					(await this.readOnLine((line) => line.entry(conversationId, id, callContext)))?.entry,
+				entries: (conversationId, query, limit, cursor, callContext) =>
+					this.readOnLine((line) =>
+						line.scanEntries(conversationEntries(conversationId, query), limit, cursor, callContext),
+					),
+				snapshot: () => options.registry.snapshot(),
+				settings,
+				models,
+				now,
+				report,
+				followNotes: (listener) => this.followNotes(listener),
+				subscribeClose: (listener) => this.subscribeClose(listener),
+			},
+			context,
+		);
 		this.#taskGraph = new TaskGraphView(this, {
 			blocked: (record) => this.#tasks.blockedReason(record),
 			subscribeBlocked: (listener) => this.#tasks.subscribeBlocked(listener),
@@ -575,30 +600,25 @@ function boundConversation(
 			return operation(bind(context));
 		};
 	};
-	function submit(draft: SubmissionDraft, context: Context): Promise<Submission>;
-	function submit(tx: Tx, draft: SubmissionDraft): Promise<SubmissionId>;
-	async function submit(
-		first: SubmissionDraft | Tx,
-		second: Context | SubmissionDraft,
-	): Promise<Submission | SubmissionId> {
+	const submit = async (draft: SubmissionDraft, context: Context): Promise<Submission> => {
 		binding.check();
-		// The overloads pair a draft with a context, and anything else (a transaction) with a draft.
-		if (!("type" in first)) {
-			// The caller's commit carries its own context, so the invocation's abort is checked here.
-			binding.signal.throwIfAborted();
-			return submissions.admit(first, id, second as SubmissionDraft);
-		}
-		const submission = await submissions.submit(id, first, bind(second as Context));
+		const submission = await submissions.submit(id, draft, bind(context));
 		return {
 			id: submission.id,
 			status: bound((callContext) => submission.status(callContext)),
 			wait: bound((callContext) => submission.wait(callContext)),
 			abort: bound((callContext) => submission.abort(callContext)),
 		};
-	}
+	};
 	return {
 		id,
 		submit,
+		admit: async (tx, draft) => {
+			binding.check();
+			// The caller's commit carries its own context, so the invocation's abort is checked here.
+			binding.signal.throwIfAborted();
+			return submissions.admit(tx, id, draft);
+		},
 		abort: async (context, options) => {
 			binding.check();
 			return tasks.abortConversation(id, options?.background === true, bind(context));

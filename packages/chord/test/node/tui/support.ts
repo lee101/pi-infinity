@@ -1,12 +1,12 @@
-// Test support for the terminal surface (slice 11 §4): a kit app with the terminal surface and the fixture's entry, a
+// Test support for the terminal surface (slice 11 §4): a test app with the terminal surface and the fixture's entry, a
 // Node new enough for the sandbox (26.5.1 or later: `CHORD_TUI_NODE`, else `node26` on the `PATH`; the tests that need
 // it are skipped without), and launchers run under it with their terminal on pipes or a pseudo-terminal.
 
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { expect } from "vitest";
-import { testApp } from "../app/support.ts";
+import { pendingWait } from "../../pending.ts";
+import { testApp } from "../test-app.ts";
 
 /** The fixture's terminal entry and the launcher driver. */
 const MAIN = fileURLToPath(new URL("../fixtures/tui/main.ts", import.meta.url));
@@ -48,13 +48,9 @@ export function linesPlugin(text: string): Record<string, string> {
 	};
 }
 
-/** A kit app with the terminal surface and the lines plugin saying `text`. */
+/** A test app with the terminal surface and the lines plugin saying `text`. */
 export function tuiApp(text = "plugin v1") {
-	return testApp({
-		kinds: { server: { platform: "node" }, worker: { platform: "node" }, tui: { platform: "node" } },
-		plugins: { lines: linesPlugin(text) },
-		tui: { entry: MAIN },
-	});
+	return testApp({ plugins: { lines: linesPlugin(text) }, tui: { entry: MAIN } });
 }
 
 /**
@@ -86,6 +82,10 @@ export class Launched {
 			this.output += chunk.toString();
 		});
 		this.exited = new Promise((resolve) => this.child.on("exit", (code) => resolve(code)));
+		// Keys typed after it ended (a case whose launcher ended early) show in its output; they crash nothing.
+		this.child.stdin!.on("error", (error) => {
+			this.output += `\n[keys not sent: ${error.message}]\n`;
+		});
 	}
 
 	/** Sends `keys` to the launcher's terminal. */
@@ -99,15 +99,21 @@ export class Launched {
 		this.type(key);
 	}
 
-	/** Waits until the output from offset `from` on matches `pattern` (20 s at most); the match. */
+	/**
+	 * Waits until the output from offset `from` on matches `pattern`; the match. No deadline of its own: the case's
+	 * timeout is the hang guard, and names this wait with its pattern.
+	 */
 	async waitFor(pattern: RegExp, from = 0): Promise<RegExpMatchArray> {
-		for (let index = 0; index < 400; index++) {
-			const found = this.output.slice(from).match(pattern);
-			if (found !== null) return found;
-			await new Promise((resolve) => setTimeout(resolve, 50));
+		const done = pendingWait(() => `waitFor ${pattern}`);
+		try {
+			for (;;) {
+				const found = this.output.slice(from).match(pattern);
+				if (found !== null) return found;
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+		} finally {
+			done();
 		}
-		expect(this.output.slice(from)).toMatch(pattern);
-		throw new Error("unreachable");
 	}
 
 	kill(): void {

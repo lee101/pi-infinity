@@ -5,7 +5,7 @@ import path from "path";
 import { type Static, Type } from "typebox";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import { pathExists, resolveToCwd } from "./path-utils.ts";
+import { existing, findExisting, localEntry, lookupFailure, pathExists, readCandidates } from "./path-utils.ts";
 import { findRenderers } from "./renderers/find.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
@@ -25,7 +25,8 @@ export function relativizeFindResultPath(
 
 const findSchema = Type.Object({
 	pattern: Type.String({
-		description: "Glob pattern to match files, e.g. '*.ts', '**/*.json', or 'src/**/*.spec.ts'",
+		description:
+			"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth",
 	}),
 	path: Type.Optional(Type.String({ description: "Directory to search in (default: current directory)" })),
 	limit: Type.Optional(Type.Number({ description: "Maximum number of results (default: 1000)" })),
@@ -108,14 +109,28 @@ export function createFindToolDefinition(
 
 				(async () => {
 					try {
-						const searchPath = resolveToCwd(searchDir || ".", ctx?.cwd || cwd);
+						const ops = customOps ?? defaultFindOperations;
+						const lookup = await findExisting(
+							readCandidates(searchDir || ".", ctx?.cwd || cwd),
+							customOps ? existing((candidate) => ops.exists(candidate)) : localEntry,
+							signal,
+						);
+						if (signal?.aborted) {
+							settle(() => reject(new Error("Operation aborted")));
+							return;
+						}
+						if (lookup.kind === "failed") {
+							settle(() => reject(lookupFailure(lookup.candidate, lookup.error)));
+							return;
+						}
+						const searchPath = lookup.candidate.absolutePath;
 						// fd treats --max-results 0 as unlimited, so a limit below 1 means 1.
 						const effectiveLimit = Math.max(1, Math.floor(limit ?? DEFAULT_LIMIT));
-						const ops = customOps ?? defaultFindOperations;
 
 						// If custom operations provide glob(), use that instead of fd.
 						if (customOps?.glob) {
-							if (!(await ops.exists(searchPath))) {
+							const checked = lookup.kind === "found" && lookup.answer === "exists";
+							if (lookup.kind === "missing" || (!checked && !(await ops.exists(searchPath)))) {
 								settle(() => reject(new Error(`Path not found: ${searchPath}`)));
 								return;
 							}
@@ -202,32 +217,32 @@ export function createFindToolDefinition(
 						if (!insideGitRepo) args.push("--no-require-git");
 
 						// fd --glob matches against the basename unless --full-path is set; in --full-path
-						// mode it matches against the absolute candidate path, so a path-containing
-						// pattern like 'src/**/*.spec.ts' needs a leading '**/' to match anything.
+						// mode it matches against the absolute candidate path.
 						// On Windows `\` is a path separator, so native patterns like 'src\**\*.ts' are
 						// normalized to '/' (#9262). On POSIX `\` stays a glob escape character.
 						let effectivePattern = process.platform === "win32" ? pattern.replaceAll("\\", "/") : pattern;
+						// fd's full paths never contain "/./", so "./src/*.ts" would find nothing; drop the "./".
+						effectivePattern = effectivePattern.replace(/^(?:\.\/)+/, "");
 						const isPathPattern = effectivePattern.includes("/");
-						if (
-							isPathPattern &&
-							!effectivePattern.startsWith("/") &&
-							!effectivePattern.startsWith("**/") &&
-							effectivePattern !== "**"
-						) {
-							effectivePattern = `**/${effectivePattern}`;
-						}
+						// fd's smart case: an all-lowercase pattern matches case-insensitively.
+						const ignoreCase = effectivePattern === effectivePattern.toLowerCase();
+						// A relative path pattern is anchored at the search path, like grep's glob (#12066):
+						// 'src/*.ts' finds 'src/a.ts' but not 'pkg/src/b.ts'; '**/src/*.ts' finds both.
+						// Absolute patterns are matched as given.
+						const isRelativePathPattern = isPathPattern && !path.isAbsolute(effectivePattern);
 						// fd before 10.5.1 never matches --full-path globs on Windows, and workarounds for that
 						// break on fd 10.5.1 (sharkdp/fd#2067). pi cannot rely on either fd version, so on
-						// Windows fd lists every entry and minimatch matches path patterns. The options keep
-						// fd's glob behavior: `*` matches dotfiles, `+(a|b)` is literal, and an all-lowercase
-						// pattern matches case-insensitively (smart case). A trailing '/**' becomes '/**/*'
-						// because minimatch's 'src/**' also matches 'src' itself and fd's does not.
+						// Windows fd lists every entry and minimatch matches path patterns against the path
+						// relative to the search path, or the absolute path for absolute patterns. The options
+						// keep fd's glob behavior: `*` matches dotfiles, `+(a|b)` is literal, and smart case.
+						// A trailing '/**' becomes '/**/*' because minimatch's 'src/**' also matches 'src'
+						// itself and fd's does not.
 						const windowsPathMatcher =
 							process.platform === "win32" && isPathPattern
 								? new Minimatch(effectivePattern.replace(/\/\*\*$/, "/**/*"), {
 										dot: true,
 										noext: true,
-										nocase: effectivePattern === effectivePattern.toLowerCase(),
+										nocase: ignoreCase,
 									})
 								: undefined;
 						if (windowsPathMatcher) {
@@ -236,6 +251,14 @@ export function createFindToolDefinition(
 							// One result past the limit tells "exactly N matches" apart from "more than N" (#7121).
 							args.push("--glob", "--max-results", String(effectiveLimit + 1));
 							if (isPathPattern) args.push("--full-path");
+							if (isRelativePathPattern) {
+								// fd matches the absolute path, so the pattern is prefixed with the glob-escaped
+								// search path. Smart case is decided by the user's pattern, not by the search
+								// path's letters, so it is set explicitly.
+								const escapedRoot = searchPath.replace(/\/+$/, "").replace(/[\\*?[\]{}]/g, "\\$&");
+								effectivePattern = `${escapedRoot}/${effectivePattern}`;
+								if (ignoreCase) args.push("--ignore-case");
+							}
 							args.push("--", effectivePattern, searchPath);
 						}
 
@@ -270,14 +293,14 @@ export function createFindToolDefinition(
 						rl.on("line", (rawLine) => {
 							const line = rawLine.replace(/\r$/, "").trim();
 							if (!line) return;
-							if (windowsPathMatcher && !windowsPathMatcher.match(line)) return;
+							const result = relativizeFindResultPath(line, searchPath);
+							if (windowsPathMatcher && !windowsPathMatcher.match(isRelativePathPattern ? result : line)) return;
 							if (resultCount === effectiveLimit) {
 								resultLimitReached = true;
 								// Without --max-results, fd keeps listing after the limit.
 								if (windowsPathMatcher) stopChild?.();
 								return;
 							}
-							const result = relativizeFindResultPath(line, searchPath);
 							resultCount++;
 							if (outputBytes - 1 <= DEFAULT_MAX_BYTES) storedResults.push(result);
 							outputBytes += Buffer.byteLength(result, "utf-8") + 1;

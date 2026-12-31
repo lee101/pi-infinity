@@ -1,7 +1,7 @@
 // Stack traces of plugin scripts (slice 7c §3, decision Q1 (b)): `vm.Script` maps no positions through a source map, so
 // every evaluated script registers its source under its filename while something of its evaluation lives (its facet, or
 // the error it threw while evaluated), and `mapStack` rewrites an error's stack through their maps, for the app's
-// reporters. A script's map is parsed at the first position looked up in it: parsed at registration, the maps of a p2
+// reporters. A script's map is parsed at the first position looked up in it: parsed at registration, the maps of an app's
 // session worker's 30 facets took about 7 MiB of its heap for its life, and most workers never map a stack.
 // Nothing global: no `Error.prepareStackTrace`, no process-wide source-map switch. The registry is a module-level `Map`
 // keyed by filename, not a `WeakMap` keyed by an owner: `mapStack` starts from a stack's text, which names only the
@@ -62,6 +62,7 @@ export function mapStack(error: unknown): string {
 		const script = scripts.get(filename);
 		if (script === undefined) return whole;
 		const entry = mapOf(script)?.findEntry(Number(line) - 1, Number(column) - 1);
+		// Node's `findEntry()` answers `{}` where no mapping covers the position.
 		if (entry === undefined || !("originalSource" in entry)) return whole;
 		const file = join(basename(script.dir), entry.originalSource).split("\\").join("/");
 		return `${file}:${entry.originalLine + 1}:${entry.originalColumn + 1}`;

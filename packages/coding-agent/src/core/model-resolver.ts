@@ -10,7 +10,6 @@ import {
 	type Model,
 	modelsAreEqual,
 } from "@earendil-works/pi-ai";
-import chalk from "chalk";
 import { minimatch } from "minimatch";
 import { isValidThinkingLevel } from "../cli/args.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
@@ -19,16 +18,17 @@ import type { ModelRuntime } from "./model-runtime.ts";
 /** Default chat model IDs for providers with built-in chat models. */
 export const defaultModelPerProvider: Partial<Record<KnownProvider, string>> = {
 	"amazon-bedrock": "us.anthropic.claude-opus-5-5",
-	"ant-ling": "Ring-2.6-1T",
+	"ant-ling": "Ling-3.1-flash",
 	anthropic: "claude-opus-5-5",
-	openai: "gpt-6.1-sol",
-	azure: "gpt-6.1-sol",
-	"openai-codex": "gpt-6.1-sol",
-	radius: "balanced",
+	openai: "gpt-6.2-sol",
+	azure: "gpt-6.2-sol",
+	"openai-codex": "gpt-6.2-sol",
+	radius: "deepseek-v4.1-flash",
 	nvidia: "nvidia/nemotron-3.5-super-vl-120b-a12b",
 	deepseek: "deepseek-v4-pro",
 	google: "gemini-4-argon",
 	"google-vertex": "gemini-4-argon",
+	"google-ai-ultra": "gemini-helium",
 	"github-copilot": "gpt-6.1-sol",
 	openrouter: "moonshotai/kimi-k2.7-code",
 	"vercel-ai-gateway": "zai/glm-5.3",
@@ -37,7 +37,7 @@ export const defaultModelPerProvider: Partial<Record<KnownProvider, string>> = {
 	cerebras: "gpt-oss-120b",
 	zai: "glm-5.3",
 	"zai-coding-cn": "glm-5.3",
-	mistral: "devstral-medium-latest",
+	mistral: "mistral-medium-latest",
 	minimax: "MiniMax-M3",
 	"minimax-cn": "MiniMax-M3",
 	moonshotai: "kimi-k2.7-code",
@@ -46,12 +46,12 @@ export const defaultModelPerProvider: Partial<Record<KnownProvider, string>> = {
 	fireworks: "accounts/fireworks/models/kimi-k3",
 	together: "moonshotai/Kimi-K3",
 	baseten: "zai-org/GLM-5.3",
-	opencode: "kimi-k2.7-code",
+	opencode: "kimi-k3.1-pro",
 	"opencode-go": "kimi-k3.1-pro",
 	"kimi-coding": "kimi-for-coding",
 	meta: "muse-spark-1.3",
-	"cloudflare-workers-ai": "@cf/moonshotai/kimi-k2.7-code",
-	"cloudflare-ai-gateway": "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+	"cloudflare-workers-ai": "@cf/zai-org/glm-5.3",
+	"cloudflare-ai-gateway": "workers-ai/@cf/zai-org/glm-5.3",
 	"qwen-token-plan": "qwen3.8-max",
 	"qwen-token-plan-cn": "qwen3.8-max",
 	"qwen-token-plan-individual": "qwen3.8-max",
@@ -291,8 +291,11 @@ function selectFuzzy(matches: Model<Api>[], usable: (provider: string) => boolea
 
 /** Prefer aliases (`claude-sonnet-4-5`) over dated versions (`claude-sonnet-4-5-20250929`), then the latest. */
 function bestFuzzyMatch(matches: readonly Model<Api>[]): Model<Api> | undefined {
-	const aliases = matches.filter((model) => isAlias(model.id));
-	return [...(aliases.length > 0 ? aliases : matches)].sort((a, b) => b.id.localeCompare(a.id))[0];
+	// A provider's rank goes first: "qwen3.8" must not pick llama.cpp's draft model over the preset using it.
+	const lowestRank = Math.min(...matches.map((model) => model.rank ?? 0));
+	const ranked = matches.filter((model) => (model.rank ?? 0) === lowestRank);
+	const aliases = ranked.filter((model) => isAlias(model.id));
+	return [...(aliases.length > 0 ? aliases : ranked)].sort((a, b) => b.id.localeCompare(a.id))[0];
 }
 
 function isAlias(id: string): boolean {
@@ -431,18 +434,6 @@ export async function resolveModelScopeWithDiagnostics(
 	return resolveModelScopeFromModels(patterns, await modelRuntime.getAvailable(undefined, options));
 }
 
-export async function resolveModelScope(
-	patterns: string[],
-	modelRuntime: ModelRuntime,
-	options?: AuthOperationOptions,
-): Promise<ScopedModel[]> {
-	const { scopedModels, diagnostics } = await resolveModelScopeWithDiagnostics(patterns, modelRuntime, options);
-	for (const diagnostic of diagnostics) {
-		console.warn(chalk.yellow(`Warning: ${diagnostic.message}`));
-	}
-	return scopedModels;
-}
-
 export interface ResolveCliModelResult {
 	model: Model<Api> | undefined;
 	thinkingLevel?: ThinkingLevel;
@@ -557,15 +548,34 @@ export interface InitialModelResult {
 	fallbackMessage: string | undefined;
 }
 
+/** A recommendation may name a model the credential doesn't allow. Try the built-in default next. */
+export function findProviderDefault(
+	runtime: ModelRuntime,
+	provider: string,
+	models: readonly Model<Api>[],
+): Model<Api> | undefined {
+	let recommended: string | undefined;
+	try {
+		recommended = runtime.getProvider(provider)?.getDefaultModelId?.();
+	} catch {
+		// Treat a failed recommendation like an absent one.
+	}
+	return (
+		models.find((model) => model.id === recommended) ??
+		models.find((model) => model.id === defaultModelPerProvider[provider as KnownProvider])
+	);
+}
+
 /**
  * Find the initial model to use based on priority:
  * 1. First model from scoped models (if not continuing/resuming)
- * 2. Saved default from settings
- * 3. First available model with valid API key
+ * 2. Resumed session, then saved default from settings
+ * 3. Provider recommendation or built-in default, then first available model
  */
 export async function findInitialModel(options: {
 	scopedModels: ScopedModel[];
 	isContinuing: boolean;
+	sessionModel?: { provider: string; modelId: string };
 	defaultProvider?: string;
 	defaultModelId?: string;
 	defaultThinkingLevel?: ThinkingLevel;
@@ -583,7 +593,6 @@ export async function findInitialModel(options: {
 	} = options;
 
 	let model: Model<Api> | undefined;
-	let thinkingLevel: ThinkingLevel = DEFAULT_THINKING_LEVEL;
 
 	// 1. Use first model from scoped models (skip if continuing/resuming)
 	if (scopedModels.length > 0 && !isContinuing) {
@@ -596,116 +605,66 @@ export async function findInitialModel(options: {
 		};
 	}
 
-	// 2. Try saved default from settings if auth is configured.
-	if (defaultProvider && defaultModelId) {
-		const found =
-			modelRuntime.getModel(defaultProvider, defaultModelId) ??
-			buildCustomProviderModel(modelRuntime, defaultProvider, defaultModelId);
-		if (found && modelRuntime.hasConfiguredAuth(found.provider)) {
-			model = found;
-			const perModel = modelThinkingLevels?.[`${defaultProvider}/${defaultModelId}`];
-			if (perModel) {
-				thinkingLevel = perModel;
-			} else if (defaultThinkingLevel) {
-				thinkingLevel = defaultThinkingLevel;
-			}
-			return { model, thinkingLevel, fallbackMessage: undefined };
-		}
-	}
-
-	// 3. Try first available model with valid API key
-	const availableModels = [...modelRuntime.getAvailableSnapshot()];
-
-	if (availableModels.length > 0) {
-		// Try to find a default model from known providers
-		for (const provider of Object.keys(defaultModelPerProvider) as KnownProvider[]) {
-			const defaultId = defaultModelPerProvider[provider];
-			const match = availableModels.find((m) => m.provider === provider && m.id === defaultId);
-			if (match) {
-				return { model: match, thinkingLevel: DEFAULT_THINKING_LEVEL, fallbackMessage: undefined };
+	// Only dynamic recommendations need an authenticated catalog, possibly before the
+	// provider has any cached models. Share one deadline and one attempt per provider
+	// across restoration, saved preferences and automatic selection.
+	const pending = new Map<string, string>();
+	if (process.env.PI_OFFLINE === undefined) {
+		for (const provider of modelRuntime.getProviders()) {
+			if (provider.getDefaultModelId && provider.refreshModels && modelRuntime.hasConfiguredAuth(provider.id)) {
+				pending.set(provider.id, provider.name);
 			}
 		}
-
-		// If no default found, use first available
-		return { model: availableModels[0], thinkingLevel: DEFAULT_THINKING_LEVEL, fallbackMessage: undefined };
+	}
+	const warnings: string[] = [];
+	let signal: AbortSignal | undefined;
+	async function discover(id: string) {
+		const name = pending.get(id);
+		if (name === undefined || signal?.aborted) return;
+		pending.delete(id);
+		signal ??= AbortSignal.timeout(5000);
+		const { aborted, errors } = await modelRuntime.refresh({ providers: [id], signal });
+		if (aborted) warnings.push(`The ${name} model catalog refresh timed out.`);
+		else if (errors.has(id)) warnings.push(`Could not refresh the ${name} model catalog.`);
 	}
 
-	// 4. No model found
-	return { model: undefined, thinkingLevel: DEFAULT_THINKING_LEVEL, fallbackMessage: undefined };
-}
-
-/**
- * Restore model from session, with fallback to available models
- */
-export async function restoreModelFromSession(
-	savedProvider: string,
-	savedModelId: string,
-	currentModel: Model<Api> | undefined,
-	shouldPrintMessages: boolean,
-	modelRuntime: ModelRuntime,
-): Promise<{ model: Model<Api> | undefined; fallbackMessage: string | undefined }> {
-	const restoredModel =
-		modelRuntime.getModel(savedProvider, savedModelId) ??
-		buildCustomProviderModel(modelRuntime, savedProvider, savedModelId);
-
-	// Check if restored model exists and still has auth configured
-	const hasConfiguredAuth = restoredModel ? modelRuntime.hasConfiguredAuth(restoredModel.provider) : false;
-
-	if (restoredModel && hasConfiguredAuth) {
-		if (shouldPrintMessages) {
-			console.log(chalk.dim(`Restored model: ${savedProvider}/${savedModelId}`));
-		}
-		return { model: restoredModel, fallbackMessage: undefined };
+	async function restore(provider: string, id: string) {
+		if (!modelRuntime.hasConfiguredAuth(provider)) return undefined;
+		const cached = modelRuntime.getModel(provider, id);
+		if (cached || !pending.has(provider)) return cached ?? buildCustomProviderModel(modelRuntime, provider, id);
+		await discover(provider);
+		return (
+			modelRuntime.getAvailableSnapshot().find((entry) => entry.provider === provider && entry.id === id) ??
+			buildCustomProviderModel(modelRuntime, provider, id)
+		);
 	}
 
-	// Model not found or no API key - fall back
-	const reason = !restoredModel ? "model no longer exists" : "no auth configured";
-
-	if (shouldPrintMessages) {
-		console.error(chalk.yellow(`Warning: Could not restore model ${savedProvider}/${savedModelId} (${reason}).`));
+	const previous = options.sessionModel;
+	if (previous) {
+		model = await restore(previous.provider, previous.modelId);
+		if (!model) warnings.push(`Could not restore model ${previous.provider}/${previous.modelId}.`);
 	}
+	if (!model && defaultProvider && defaultModelId) model = await restore(defaultProvider, defaultModelId);
 
-	// If we already have a model, use it as fallback
-	if (currentModel) {
-		if (shouldPrintMessages) {
-			console.log(chalk.dim(`Falling back to: ${currentModel.provider}/${currentModel.id}`));
-		}
-		return {
-			model: currentModel,
-			fallbackMessage: `Could not restore model ${savedProvider}/${savedModelId} (${reason}). Using ${currentModel.provider}/${currentModel.id}.`,
-		};
-	}
-
-	// Try to find any available model
-	const availableModels = [...modelRuntime.getAvailableSnapshot()];
-
-	if (availableModels.length > 0) {
-		// Try to find a default model from known providers
-		let fallbackModel: Model<Api> | undefined;
-		for (const provider of Object.keys(defaultModelPerProvider) as KnownProvider[]) {
-			const defaultId = defaultModelPerProvider[provider];
-			const match = availableModels.find((m) => m.provider === provider && m.id === defaultId);
-			if (match) {
-				fallbackModel = match;
-				break;
+	if (!model) {
+		const byProvider = Map.groupBy(modelRuntime.getAvailableSnapshot(), (entry) => entry.provider);
+		const providers = new Set([...Object.keys(defaultModelPerProvider), ...byProvider.keys(), ...pending.keys()]);
+		for (const id of providers) {
+			let models = byProvider.get(id);
+			if (pending.has(id)) {
+				await discover(id);
+				models = modelRuntime.getAvailableSnapshot().filter((entry) => entry.provider === id);
 			}
+			if (!models?.length) continue;
+			model = findProviderDefault(modelRuntime, id, models);
+			if (model) break;
 		}
-
-		// If no default found, use first available
-		if (!fallbackModel) {
-			fallbackModel = availableModels[0];
-		}
-
-		if (shouldPrintMessages) {
-			console.log(chalk.dim(`Falling back to: ${fallbackModel.provider}/${fallbackModel.id}`));
-		}
-
-		return {
-			model: fallbackModel,
-			fallbackMessage: `Could not restore model ${savedProvider}/${savedModelId} (${reason}). Using ${fallbackModel.provider}/${fallbackModel.id}.`,
-		};
+		model ??= modelRuntime.getAvailableSnapshot()[0];
 	}
-
-	// No models available
-	return { model: undefined, fallbackMessage: undefined };
+	const perModel = model && modelThinkingLevels?.[`${model.provider}/${model.id}`];
+	return {
+		model,
+		thinkingLevel: perModel ?? defaultThinkingLevel ?? DEFAULT_THINKING_LEVEL,
+		fallbackMessage: warnings.join(" ") || undefined,
+	};
 }

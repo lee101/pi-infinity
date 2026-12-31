@@ -1,8 +1,10 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
-import { Connection, isConnectionLost, RemoteError } from "../src/connection.ts";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Connection, isConnectionLost, RemoteError, type Transport, type TransportEvents } from "../src/connection.ts";
+import { daemon } from "./daemon.ts";
 
 const connections: Connection[] = [];
 afterAll(() => {
@@ -22,6 +24,16 @@ function connect(script: string | (() => string), onLog?: (text: string) => void
 /** A script that writes `stderr` and exits with `code` once the write is flushed. */
 function failing(stderr: string, code = 1): string {
 	return `process.stderr.write(${JSON.stringify(stderr)}, () => process.exit(${code}));`;
+}
+
+/** Whether a process with this pid exists (signal 0 only checks, on every platform). */
+function isRunning(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 async function startError(connection: Connection): Promise<Error> {
@@ -219,5 +231,251 @@ describe("Connection of a ready daemon", () => {
 		expect(outcome.message).toBe("pi-env connection lost");
 		// The process the daemon started holds its pipes for 3 s; the request must not wait for them.
 		expect(Date.now() - started).toBeLessThan(2000);
+	});
+});
+
+describe("Connection timeouts", () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	function replyFrame(type: number, id: number, json: Record<string, unknown>): Buffer {
+		const body = Buffer.from(JSON.stringify(json));
+		const header = Buffer.alloc(13);
+		header.writeUInt32BE(9 + body.length, 0);
+		header.writeUInt8(type, 4);
+		header.writeUInt32BE(id, 5);
+		header.writeUInt32BE(body.length, 9);
+		return Buffer.concat([header, body]);
+	}
+
+	/** A transport whose daemon answers `hello` only when `answer` is called. */
+	function slowDaemon(): { connection: Connection; answer: () => void } {
+		let answer = () => {};
+		const connection = new Connection({
+			transport: async (token, events) => {
+				let hello: number | undefined;
+				answer = () => {
+					events.data(Buffer.from(`PI-ENV ${token}\n`));
+					const info = { protocol: 1, version: "test", os: "linux", arch: "x86_64", home: "/", tmpdir: "/tmp" };
+					events.data(replyFrame(2, hello!, info));
+				};
+				return {
+					write: (data) => {
+						const bytes = Buffer.from(data);
+						if (bytes.readUInt8(4) === 1) hello ??= bytes.readUInt32BE(5);
+					},
+					close: () => {},
+				};
+			},
+		});
+		connections.push(connection);
+		return { connection, answer: () => answer() };
+	}
+
+	// #12648: the silence limit (30 s) applied before hello and cut the 60 s start short.
+	it("lets the daemon take longer than the silence limit to answer hello", async () => {
+		const { connection, answer } = slowDaemon();
+		const info = connection.info();
+		await vi.advanceTimersByTimeAsync(40_000);
+		answer();
+		expect((await info).protocol).toBe(1);
+	});
+
+	it("fails the start after 60 s without hello", async () => {
+		const { connection } = slowDaemon();
+		const info = connection.info().catch((error: unknown) => error);
+		await vi.advanceTimersByTimeAsync(60_000);
+		const error = await info;
+		expect(isConnectionLost(error)).toBe(true);
+		expect((error as Error).message).toBe("pi-env did not answer within 60 s");
+	});
+
+	it("counts a ready daemon silent for over 30 s as lost", async () => {
+		const { connection, answer } = slowDaemon();
+		const info = connection.info();
+		await vi.advanceTimersByTimeAsync(40_000);
+		answer();
+		await info;
+		const pending = connection.request("lstat", { path: "/" }).catch((error: unknown) => error);
+		await vi.advanceTimersByTimeAsync(35_000);
+		const error = await pending;
+		expect(isConnectionLost(error)).toBe(true);
+		expect((error as Error).message).toBe("pi-env connection timed out");
+	});
+});
+
+describe("Connection close", () => {
+	it("resolves once the daemon's process exited", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "pi-env-close-"));
+		const started = join(directory, "started");
+		try {
+			// A daemon that never says hello and takes a moment to exit when stopped. Windows has no SIGTERM handlers
+			// (`kill` terminates at once), so there the delay is not exercised, but the process must still be gone.
+			const connection = connect(`
+const { renameSync, writeFileSync } = require("node:fs");
+process.on("SIGTERM", () => setTimeout(() => process.exit(0), 300));
+writeFileSync(${JSON.stringify(`${started}.tmp`)}, String(process.pid));
+renameSync(${JSON.stringify(`${started}.tmp`)}, ${JSON.stringify(started)});
+setInterval(() => {}, 1000);
+`);
+			const starting = connection.info().catch((error: unknown) => error);
+			while (!existsSync(started)) await new Promise((resolve) => setTimeout(resolve, 10));
+			const pid = Number(readFileSync(started, "utf8"));
+			await connection.close();
+			expect(isRunning(pid)).toBe(false);
+			expect((await starting) instanceof RemoteError).toBe(true);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("lets the daemon clean up before it exits", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "pi-env-close-"));
+		const cleaned = join(directory, "cleaned");
+		try {
+			// A daemon that cleans up when its input ends or `SIGTERM` arrives, as pi-env's ends what its commands started.
+			// On Windows `kill` terminates at once, so the daemon must get to its input's end first.
+			const connection = connect(`
+const { writeFileSync } = require("node:fs");
+const cleanUp = () => setTimeout(() => {
+	writeFileSync(${JSON.stringify(cleaned)}, "");
+	process.exit(0);
+}, 100);
+process.stdin.on("end", cleanUp).resume();
+process.on("SIGTERM", cleanUp);
+setInterval(() => {}, 1000);
+`);
+			const starting = connection.info().catch((error: unknown) => error);
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			await connection.close();
+			expect(existsSync(cleaned)).toBe(true);
+			await starting;
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("stops a start in flight through its signal and waits for it", async () => {
+		let stopped = false;
+		const connection = new Connection({
+			command: (signal) =>
+				new Promise((_resolve, reject) =>
+					signal.addEventListener("abort", () =>
+						setTimeout(() => {
+							stopped = true;
+							reject(new Error("stopped"));
+						}, 50),
+					),
+				),
+		});
+		connections.push(connection);
+		const starting = connection.info().catch((error: unknown) => error);
+		await connection.close();
+		expect(stopped).toBe(true);
+		expect((await starting) as Error).toMatchObject({ message: "Connection closed" });
+	});
+});
+
+describe("Connection over a transport", () => {
+	/**
+	 * A transport to the real daemon over its pipes, as a relay would carry them: noise before the sync line, every
+	 * chunk split into single bytes, so chunk boundaries carry no meaning.
+	 */
+	function pipeTransport(opened: Array<{ closed: boolean; end: (reason: string) => void }>) {
+		return async (token: string, events: TransportEvents): Promise<Transport> => {
+			const child = spawn(daemon, ["serve", "--token", token], { stdio: ["pipe", "pipe", "pipe"] });
+			const state = { closed: false, end: (reason: string) => events.end(reason) };
+			opened.push(state);
+			events.data(Buffer.from("relay banner\n"));
+			child.stdout.on("data", (chunk: Buffer) => {
+				for (const byte of chunk) events.data(Uint8Array.of(byte));
+			});
+			child.stderr.setEncoding("utf8").on("data", (text: string) => events.log(text));
+			child.on("close", () => events.end("pipe closed"));
+			return {
+				write: (data) => child.stdin.write(data),
+				close: () => {
+					state.closed = true;
+					child.kill();
+				},
+			};
+		};
+	}
+
+	it("speaks the daemon's protocol over the transport's byte stream", async () => {
+		const opened: Array<{ closed: boolean; end: (reason: string) => void }> = [];
+		const logged: string[] = [];
+		const connection = new Connection({ transport: pipeTransport(opened), onLog: (text) => logged.push(text) });
+		connections.push(connection);
+		const info = await connection.info();
+		expect(info.protocol).toBe(1);
+		const { json } = await connection.request("lstat", { path: info.home });
+		expect(json.kind).toBe("directory");
+		expect(logged).toContain("relay banner");
+		connection.close();
+		expect(opened.map((state) => state.closed)).toEqual([true]);
+	});
+
+	it("fails requests as lost with the transport's reason when it ends, and opens a new one at the next", async () => {
+		const opened: Array<{ closed: boolean; end: (reason: string) => void }> = [];
+		const connection = new Connection({ transport: pipeTransport(opened) });
+		connections.push(connection);
+		const first = await connection.session();
+		const pending = connection.request("exec", { command: "sleep 5", cwd: "/" }).catch((error: unknown) => error);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		opened[0]?.end("the relay went away");
+		const error = await pending;
+		expect(isConnectionLost(error)).toBe(true);
+		expect((error as Error).message).toBe("the relay went away");
+		expect(await connection.session()).not.toBe(first);
+		expect(opened.length).toBe(2);
+	});
+
+	it("reports a failing transport as a lost spawn error and tries again; its own errors stand", async () => {
+		let attempts = 0;
+		const connection = new Connection({
+			transport: async () => {
+				attempts++;
+				throw new Error("Radius refused the channel (503)");
+			},
+		});
+		connections.push(connection);
+		const error = await startError(connection);
+		if (!(error instanceof RemoteError)) throw error;
+		expect(error.code).toBe("spawn_error");
+		expect(isConnectionLost(error)).toBe(true);
+		expect(error.message).toBe("Radius refused the channel (503)");
+		await startError(connection);
+		expect(attempts).toBe(2);
+		const refusing = new Connection({
+			transport: async () => {
+				throw new RemoteError({ code: "EACCES", message: "not yours" });
+			},
+		});
+		connections.push(refusing);
+		const refusal = await startError(refusing);
+		expect(refusal instanceof RemoteError && refusal.code).toBe("EACCES");
+		expect(isConnectionLost(refusal)).toBe(false);
+	});
+
+	it("fails the start with the end's reason and the logged text when the stream ends before hello", async () => {
+		const connection = new Connection({
+			transport: async (_token, events) => {
+				setTimeout(() => {
+					events.log("machine is offline\n");
+					events.end("channel closed (1011)");
+				}, 10);
+				return { write: () => {}, close: () => {} };
+			},
+		});
+		connections.push(connection);
+		const error = await startError(connection);
+		expect(isConnectionLost(error)).toBe(true);
+		expect(error.message).toBe("channel closed (1011)\nremote stderr:\nmachine is offline");
 	});
 });

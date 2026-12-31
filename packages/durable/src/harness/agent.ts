@@ -217,11 +217,11 @@ export async function createAgent(tx: Tx, conversation: ConversationRecord): Pro
 
 /** Handlers of the selected extensions' hooks for a task name, in extension order. */
 export function agentHooks(
-	agent: Agent,
+	extensions: readonly Extension[],
 	taskName: string,
 ): { readonly extension: string; readonly handlers: object }[] {
 	const handlers: { readonly extension: string; readonly handlers: object }[] = [];
-	for (const extension of agent.extensions) {
+	for (const extension of extensions) {
 		for (const hook of extension.hooks ?? []) {
 			if (hook.task === taskName) handlers.push({ extension: extension.name, handlers: hook.handlers });
 		}
@@ -234,7 +234,7 @@ export function sectionExtension(agent: Agent, key: string): string | undefined 
 	let found: string | undefined;
 	for (const extension of agent.extensions) {
 		const provides = extension.sections?.some((section) => section.key === key) === true;
-		const wraps = extension.wraps?.some((wrap) => "section" in wrap && wrap.section === key) === true;
+		const wraps = extension.wraps?.some((wrap) => wrap.kind === "section" && wrap.section === key) === true;
 		if (provides || wraps) found = extension.name;
 	}
 	return found;
@@ -245,7 +245,7 @@ export function toolExtension(agent: Agent, name: string): string | undefined {
 	let found: string | undefined;
 	for (const extension of agent.extensions) {
 		const provides = extension.tools?.some((tool) => tool.name === name) === true;
-		const wraps = extension.wraps?.some((wrap) => "tool" in wrap && wrap.tool === name) === true;
+		const wraps = extension.wraps?.some((wrap) => wrap.kind === "tool" && wrap.tool === name) === true;
 		if (provides || wraps) found = extension.name;
 	}
 	return found;
@@ -273,7 +273,7 @@ export function resolveAgent<Tool extends ToolRegistration>(
 	for (const extension of extensions) {
 		for (const wrap of extension.wraps ?? []) {
 			const wrapReport = (error: unknown) => report(error, extension.name);
-			if ("tool" in wrap)
+			if (wrap.kind === "tool")
 				applyWrap(
 					composed,
 					wrap.tool,
@@ -350,7 +350,7 @@ function filterTools<Tool extends ToolRegistration>(tools: Tool[], filter: Agent
 }
 
 /** Selected installed extensions: the stored array, or the default selection edited by `{ add, remove }`. */
-function selectExtensions<Tool extends ToolRegistration>(
+export function selectExtensions<Tool extends ToolRegistration>(
 	stored: AgentState["extensions"],
 	snapshot: RegistrySnapshot<Tool>,
 	settings: Settings,

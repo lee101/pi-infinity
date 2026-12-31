@@ -5,6 +5,7 @@ import { defineDoc } from "../documents.ts";
 import type { Transaction } from "../session/transaction.ts";
 import type {
 	CommitOptions,
+	ConversationId,
 	EntryId,
 	JsonObject,
 	SubmissionId,
@@ -13,9 +14,16 @@ import type {
 	TaskRecord,
 	Tx,
 } from "../types.ts";
-import { convertPartial } from "./generation.ts";
+import {
+	type Answered,
+	checkpointAnswer,
+	convertPartial,
+	type GenerationCheckpoint,
+	plainAnswer,
+} from "./generation.ts";
+import { conversationTail, noteRunEnd } from "./run-ends.ts";
 import type { SchedulerOutcome } from "./scheduler.ts";
-import type { CompactionReason, CompactionResult, ToolDiagnostic } from "./types.ts";
+import type { CompactionReason, CompactionResult, RunCut, RunEnd, RunSummary, ToolDiagnostic } from "./types.ts";
 
 /** What a running tool call publishes, shared by model-issued and nested calls. */
 type SlotProgress = {
@@ -77,8 +85,8 @@ export type CompactionStatus = {
 	/** Whether a generation waits for it: a compaction the generation owns. */
 	blocking: boolean;
 	attempt: number;
-	/** Durable backoff before the next summarization attempt. */
-	retry?: { at: number; error: string };
+	/** Durable backoff before the next summarization attempt: scheduled `from`, due `at`, as `generation.retry`. */
+	retry?: { from: number; at: number; error: string };
 };
 
 /** The newest compaction that failed since a compaction last produced a summary (spec §8.7). */
@@ -152,9 +160,11 @@ export type LiveRun = {
 	first?: EntryId;
 	/**
 	 * Present once the run answered and its generation waits for the tasks `afterRun` hooks asked for, listed once
-	 * created: queued items stay queued until they are terminal, and the run then ends without a failure.
+	 * created: queued items stay queued until they are terminal, and the run then ends without a failure. `summary` is
+	 * how it answered, which its end reports (`RunEnd`); absent in a run held by an earlier version, whose end reports it
+	 * from the generation's checkpoint.
 	 */
-	afterRun?: { tasks?: TaskId[] };
+	afterRun?: { tasks?: TaskId[]; summary?: RunSummary };
 	/**
 	 * Present while tasks an `onYield` hook asked for decide whether the answer stands (spec suspendable §6): the
 	 * answer's entry, which the tasks read, and the tasks. The inputs stay open; every exit but a continuation settles
@@ -172,8 +182,11 @@ export type LiveState = {
 		attempt: number;
 		/** Committed throttled partial of the in-flight response. */
 		message?: JsonRepresentation<AssistantMessage>;
-		/** Durable backoff before the next attempt. */
-		retry?: { at: number; error: string };
+		/**
+		 * Durable backoff before the next attempt: scheduled `from` (the scheduling commit's `now`), due `at`, so a client
+		 * that joins during it can show how much of it has passed.
+		 */
+		retry?: { from: number; at: number; error: string };
 		/** Provider-side deferred response being polled. */
 		deferred?: { pollAt: number };
 	};
@@ -201,21 +214,30 @@ export type LiveState = {
 
 export const LiveDoc = defineDoc<LiveState>({
 	kind: "pi.live",
-	version: 3,
+	version: 4,
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
 	initial: () => ({}),
 	// Version 1 named a compaction's trigger `reason`, in `compactions` and `compactionFailure`. Versions 1 and 2 (as
 	// builds before `run.turns` stored it) may lack `run.turns`: a run in flight across the upgrade counts its turns
-	// from 0. Version 2 already names the trigger `trigger`, so renaming leaves it alone.
+	// from 0. Version 2 already names the trigger `trigger`, so renaming leaves it alone. Versions 1 to 3 stored a
+	// retry backoff without its start `from`: a pending one gets `from = at`, a backoff of unknown length shown as due.
 	migrate: (value) => {
-		const live = value as { run?: JsonObject; compactions?: JsonObject[]; compactionFailure?: JsonObject };
-		const { run, compactions, compactionFailure } = live;
+		const live = value as {
+			run?: JsonObject;
+			generation?: JsonObject;
+			compactions?: JsonObject[];
+			compactionFailure?: JsonObject;
+		};
+		const { run, generation, compactions, compactionFailure } = live;
 		return {
 			...value,
 			...(run === undefined ? {} : { run: { ...run, turns: typeof run.turns === "number" ? run.turns : 0 } }),
-			...(compactions === undefined ? {} : { compactions: compactions.map(renameReason) }),
+			...(generation === undefined ? {} : { generation: startRetry(generation) }),
+			...(compactions === undefined
+				? {}
+				: { compactions: compactions.map((status) => startRetry(renameReason(status))) }),
 			...(compactionFailure === undefined ? {} : { compactionFailure: renameReason(compactionFailure) }),
 		} as LiveState;
 	},
@@ -233,6 +255,13 @@ export const LiveDoc = defineDoc<LiveState>({
 /** A copy of a version 1 compaction status or failure with `reason` renamed `trigger`, its keys in their order. */
 function renameReason(value: JsonObject): JsonObject {
 	return Object.fromEntries(Object.entries(value).map(([key, field]) => [key === "reason" ? "trigger" : key, field]));
+}
+
+/** A generation or compaction status whose pending retry, stored before version 4, gets `from = at`. */
+function startRetry(value: JsonObject): JsonObject {
+	const retry = value.retry as JsonObject | undefined;
+	if (retry === undefined) return value;
+	return { ...value, retry: { from: retry.at, ...retry } };
 }
 
 /**
@@ -279,49 +308,95 @@ export function cutOffCount(task: { readonly restarts?: number }): string {
 	return restarts === 1 ? "once" : `${restarts} times in a row`;
 }
 
-/** How a run ends: with an answer, or without one, settling its inputs `unanswered` and recording why. */
-export type RunEnd =
-	| { readonly status: "done"; readonly answer: EntryId }
+/**
+ * How a run ends: with an answer (also a run that answered and is cut short while its after-answer tasks run, `cut`),
+ * or without one, settling its inputs `unanswered` and recording why. A run that answered before its end commit, held
+ * or yielding, gets its answer from `answerOf()`.
+ */
+export type RunSettlement =
+	| (Answered & { readonly status: "done"; readonly cut?: RunCut })
 	| {
 			readonly status: "unanswered";
 			readonly reason: RunFailureReason;
 			readonly detail?: string;
 			/** The inputs' settlement; default `unanswered` with `reason` and `detail`. */
 			readonly settlement?: SubmissionSettlement;
+			/**
+			 * The run's last entry when the commit has placed entries of a later run already; default the conversation's
+			 * newest entry (`RunEnd.last`).
+			 */
+			readonly last?: EntryId;
 	  };
 
 /**
- * End the run owned by `taskId`: settle each of its inputs, remove `run`, and, without an answer, record
- * `runFailure`. A run that answered already, and runs only its `afterRun` tasks, records no failure, however it ends.
- * Always removes `generation`, `tools`, and `nestedTools`, whose presentation belongs to the ending run.
+ * End the run owned by `taskId` in `conversationId`: settle each of its inputs, remove `run`, without an answer record
+ * `runFailure`, and note its `RunEnd` for the `onRunEnd` hooks (spec §8.8). A run held for its `afterRun` tasks ends
+ * with the summary it recorded when it answered. Always removes `generation`, `tools`, and `nestedTools`, whose
+ * presentation belongs to the ending run.
  */
-export function endRun(tx: Tx, live: Draft<LiveState>, taskId: TaskId, end: RunEnd): void {
-	if (live.run?.taskId === taskId) {
-		const inputs = [...live.run.inputs];
-		const { first } = live.run;
-		if (end.status === "done") {
-			for (const id of inputs) tx.settleSubmission(id, { status: "done", answer: end.answer });
-		} else if (live.run.afterRun === undefined) {
-			const { reason, detail } = end;
-			const settlement = end.settlement ?? {
-				status: "unanswered",
-				reason,
-				...(detail === undefined ? {} : { detail }),
-			};
-			for (const id of inputs) tx.settleSubmission(id, settlement);
-			live.runFailure = {
-				taskId,
-				inputs,
-				reason,
-				...(detail === undefined ? {} : { detail }),
-				...(first === undefined ? {} : { first }),
-			};
-		}
+export async function endRun(
+	tx: Tx,
+	live: Draft<LiveState>,
+	conversationId: ConversationId,
+	taskId: TaskId,
+	end: RunSettlement,
+): Promise<void> {
+	const run = live.run;
+	let ended: RunEnd | undefined;
+	if (run?.taskId === taskId) {
+		ended = await settleRun(tx, live, run, conversationId, taskId, end);
 		delete live.run;
 	}
 	delete live.generation;
 	delete live.tools;
 	delete live.nestedTools;
+	if (ended !== undefined) await noteRunEnd(tx, conversationId, ended);
+}
+
+/** Settle the inputs of `run`, ending now, record `runFailure` when it did not answer, and say how it ended. */
+async function settleRun(
+	tx: Tx,
+	live: Draft<LiveState>,
+	run: Draft<LiveRun>,
+	conversationId: ConversationId,
+	taskId: TaskId,
+	end: RunSettlement,
+): Promise<RunEnd> {
+	const inputs = [...run.inputs];
+	const first = run.first;
+	if (end.status === "done") {
+		const { reason, answer, last } = end;
+		for (const id of inputs) tx.settleSubmission(id, { status: "done", answer });
+		return {
+			kind: "answered",
+			reason,
+			taskId,
+			// A run started before `first` was recorded has its answer as its first entry, as its summary does.
+			first: first ?? answer,
+			answer,
+			last,
+			...(end.cut === undefined ? {} : { cut: end.cut }),
+		};
+	}
+	const { reason, detail } = end;
+	const settlement = end.settlement ?? { status: "unanswered", reason, ...(detail === undefined ? {} : { detail }) };
+	for (const id of inputs) tx.settleSubmission(id, settlement);
+	live.runFailure = {
+		taskId,
+		inputs,
+		reason,
+		...(detail === undefined ? {} : { detail }),
+		...(first === undefined ? {} : { first }),
+	};
+	const last = end.last ?? (await conversationTail(tx, conversationId));
+	return {
+		kind: "unanswered",
+		reason,
+		...(detail === undefined ? {} : { detail }),
+		taskId,
+		...(first === undefined ? {} : { first }),
+		...(last === undefined ? {} : { last }),
+	};
 }
 
 /** Add the status of a compaction task created in this commit; statuses stay in task ID order. */
@@ -358,9 +433,26 @@ export function failCompactionStatus(live: Draft<LiveState>, taskId: TaskId, err
  * the commit that creates its task, task IDs ascend in commit order, and removal keeps the order.
  */
 export function toolSlot(live: Draft<LiveState>, taskId: TaskId): Draft<ToolSlot | NestedToolSlot> | undefined {
+	return live.tools?.find((each) => each.taskId === taskId) ?? nestedSlot(live, taskId);
+}
+
+/** A tool task's slot in `pi.live`, told apart by whose call it is: a model-issued call's, or a nested call's. */
+export type FoundSlot =
+	| { readonly kind: "model"; readonly slot: Draft<ToolSlot> }
+	| { readonly kind: "nested"; readonly slot: Draft<NestedToolSlot> };
+
+/** The slot of tool task `taskId` with whose call it is, if `pi.live` still lists it (see `toolSlot`). */
+export function findSlot(live: Draft<LiveState>, taskId: TaskId): FoundSlot | undefined {
 	const slot = live.tools?.find((each) => each.taskId === taskId);
-	if (slot !== undefined || live.nestedTools === undefined) return slot;
+	if (slot !== undefined) return { kind: "model", slot };
+	const nested = nestedSlot(live, taskId);
+	return nested === undefined ? undefined : { kind: "nested", slot: nested };
+}
+
+/** The nested slot of tool task `taskId`, by binary search over the ascending task IDs. */
+function nestedSlot(live: Draft<LiveState>, taskId: TaskId): Draft<NestedToolSlot> | undefined {
 	const nested = live.nestedTools;
+	if (nested === undefined) return undefined;
 	let low = 0;
 	let high = nested.length - 1;
 	while (low <= high) {
@@ -436,7 +528,7 @@ export async function settleSchedulerOutcome(
 	// and keeps that meaning. Its run ends `aborted`, with the limit as detail, and an aborted compaction is no failure.
 	const detail = outcome.status === "faulted" ? outcome.error.detail : undefined;
 	const cutOff =
-		typeof detail === "object" && detail !== null && "reason" in detail && detail.reason === "restart_limit";
+		typeof detail === "object" && detail !== null && !Array.isArray(detail) && detail.reason === "restart_limit";
 	if (record.kind === COMPACTION_TASK_KIND) {
 		const live = await tx.doc(LiveDoc, record.conversationId);
 		if (cutOff) removeCompactionStatus(live, record.id);
@@ -444,16 +536,24 @@ export async function settleSchedulerOutcome(
 		return;
 	}
 	if (!RUN_TASK_KINDS.has(record.kind)) return;
-	const live = await tx.doc(LiveDoc, record.conversationId);
-	if (live.run?.taskId !== record.id) return;
-	// The run answered and waited for its `onYield` tasks: it ends with its answer, without a failure.
-	const answered = live.run.yield?.answer;
-	if (answered !== undefined) return endRun(tx, live, record.id, { status: "done", answer: answered });
+	const { conversationId } = record;
+	const live = await tx.doc(LiveDoc, conversationId);
+	const run = live.run;
+	if (run?.taskId !== record.id) return;
+	// The run answered and waited for its `onYield` or `afterRun` tasks: it ends with its answer, without a failure. A
+	// held outcome (`completing`) keeps no checkpoint; the run's recorded summary comes first anyway.
+	const checkpoint = record.state.checkpoint as GenerationCheckpoint | undefined;
+	const answered = answerOf(run, checkpoint === undefined ? undefined : checkpointAnswer(checkpoint));
+	if (answered !== undefined) {
+		const cut = outcome.status === "orphaned" ? "orphaned" : cutOff ? "aborted" : "faulted";
+		return endRun(tx, live, conversationId, record.id, { status: "done", ...answered, cut });
+	}
 	// Cut off, the abort handler may have died converting the partial: the run ends without it.
-	if (!cutOff) await convertPartial(tx, live, record.conversationId);
-	endRun(
+	if (!cutOff) await convertPartial(tx, live, conversationId);
+	await endRun(
 		tx,
 		live,
+		conversationId,
 		record.id,
 		outcome.status === "faulted"
 			? { status: "unanswered", reason: cutOff ? "aborted" : "faulted", detail: outcome.error.message }
@@ -464,4 +564,15 @@ export async function settleSchedulerOutcome(
 					settlement: { status: "unanswered", reason: outcome.reason },
 				},
 	);
+}
+
+/**
+ * How a run that answered before its end, held for its `afterRun` tasks or yielding to its `onYield` tasks, answered:
+ * the one place that decides it. A held run's recorded summary (`LiveRun.afterRun.summary`), a yielding run's answer,
+ * else `fallback`, its generation checkpoint's (`checkpointAnswer()`), which a run held by an earlier version without a
+ * summary needs; `undefined` when there is none of them (a run that has not answered).
+ */
+export function answerOf<F extends Answered | undefined>(run: Draft<LiveRun> | undefined, fallback: F): Answered | F {
+	if (run?.yield !== undefined) return plainAnswer(run.yield.answer);
+	return run?.afterRun?.summary ?? fallback;
 }

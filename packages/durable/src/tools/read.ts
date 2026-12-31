@@ -14,6 +14,7 @@ import type { ToolDiagnostic, ToolExecutionApi, ToolExecutionResult, ToolRegistr
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
+	formatLimit,
 	formatSize,
 	type TruncationResult,
 	truncateHeadOf,
@@ -23,10 +24,11 @@ import { requireEnv } from "./env.ts";
 import { detectSupportedImageMimeTypeOf, imageDimensions } from "./image.ts";
 import {
 	base64Length,
-	DEFAULT_IMAGE_LIMITS,
 	type ImageLimits,
 	type ImageProcessor,
 	INLINE_IMAGE_TYPES,
+	imageLimits,
+	preparedNotes,
 	toBase64,
 } from "./image-processor.ts";
 import { resolveReadToolPath } from "./path-utils.ts";
@@ -54,6 +56,11 @@ const readStructuredOutputSchema = union([
 export type ReadToolDetails = {
 	/** How the shown text was cut; the text itself is the result content. */
 	truncation?: Omit<TruncationResult, "content">;
+	/**
+	 * Id of the conversation's model when the image was read, if it has no image input. For UIs only: the model gets
+	 * pi-ai's placeholder per request, so the stored result stays right after a switch to a vision model.
+	 */
+	imageUnsupportedByModel?: string;
 };
 
 const READ_CHUNK = 64 * 1024;
@@ -65,26 +72,30 @@ function sliceIndex(value: number): number {
 
 /**
  * The decoded start of bytes `[start, end)` of the file, decoded as part of the whole file: all of it, or enough for
- * `truncateHeadOf` (more than `DEFAULT_MAX_BYTES + 1` bytes, or `DEFAULT_MAX_LINES` newlines).
+ * `truncateHeadOf` within `limits` (more than `maxBytes + 1` bytes, or `maxLines` newlines).
  */
 async function readHead(
 	reader: BinaryReader,
 	start: number,
 	end: number,
 	skipBom: boolean,
+	limits: ReadLimits,
 	context: Context,
 ): Promise<string> {
 	const decoder = rangeDecoder();
 	let text = "";
 	let newlines = 0;
+	// The decoded text's UTF-8 size, counted per chunk: counting the whole text at each chunk is quadratic in the limit.
+	let size = 0;
 	for (let position = skipBom && start === 0 ? 3 : start; position < end; ) {
 		const bytes = getOrThrow(await reader.read(position, Math.min(READ_CHUNK, end - position), context));
 		if (bytes.length === 0) break;
 		position += bytes.length;
 		const decoded = decoder.decode(bytes, { stream: true });
 		text += decoded;
+		size += utf8ByteLength(decoded);
 		for (let index = decoded.indexOf("\n"); index !== -1; index = decoded.indexOf("\n", index + 1)) newlines++;
-		if (newlines >= DEFAULT_MAX_LINES || utf8ByteLength(text) > DEFAULT_MAX_BYTES + 1) return text;
+		if (newlines >= limits.maxLines || size > limits.maxBytes + 1) return text;
 	}
 	return text + decoder.decode();
 }
@@ -92,7 +103,14 @@ async function readHead(
 export type ReadToolOptions = {
 	/** Resizes and converts images; without one, images within `DEFAULT_IMAGE_LIMITS.maxBytes` pass through as they are. */
 	readonly images?: ImageProcessor;
+	/** The most lines of text one read returns; default `DEFAULT_MAX_LINES`. */
+	readonly maxLines?: number;
+	/** The most bytes of text one read returns; default `DEFAULT_MAX_BYTES`. */
+	readonly maxBytes?: number;
 };
+
+/** The text a read returns at most, the defaults filled in. */
+type ReadLimits = { readonly maxLines: number; readonly maxBytes: number };
 
 /**
  * Reads text files and images. Remarks about truncation, continuation, and image processing are diagnostics; the content
@@ -100,15 +118,22 @@ export type ReadToolOptions = {
  */
 export function createReadTool(options: ReadToolOptions = {}): ToolRegistration<typeof readSchema, ReadToolDetails> {
 	const formats = options.images === undefined ? "jpg, png, gif, webp" : "jpg, png, gif, webp, bmp";
+	const limits: ReadLimits = {
+		maxLines: options.maxLines ?? DEFAULT_MAX_LINES,
+		maxBytes: options.maxBytes ?? DEFAULT_MAX_BYTES,
+	};
 	return defineTool({
 		name: "read",
-		description: `Read the contents of a file. Supports text files and images (${formats}). Images are sent as attachments. For text files, output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
+		description: `Read the contents of a file. Supports text files and images (${formats}). Images are sent as attachments. For text files, output is truncated to ${limits.maxLines} lines or ${formatLimit(limits.maxBytes)} (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
 		parameters: readSchema,
 		structuredOutputSchema: readStructuredOutputSchema,
+		// The Harness bounds the result by the same limits: what the read cut to them passes whole.
+		outputLimits: limits,
 		async execute(args, api, context) {
-			const { path, offset, limit } = args;
+			const { offset, limit } = args;
 			const env = requireEnv(api);
-			const absolutePath = await resolveReadToolPath(env, path, context);
+			// Messages name the spelling found.
+			const { spelling: path, absolutePath } = await resolveReadToolPath(env, args.path, context);
 			const reader = getOrThrow(await env.openBinaryReader(absolutePath, undefined, context));
 			try {
 				// A concurrent writer can change the file between the scan and the reads. Appending (a growing log) leaves
@@ -121,7 +146,7 @@ export function createReadTool(options: ReadToolOptions = {}): ToolRegistration<
 					});
 					const result =
 						mimeType === undefined
-							? await readText(reader, path, offset, limit, context)
+							? await readText(reader, path, offset, limit, limits, context)
 							: await readImage(
 									reader,
 									before,
@@ -146,7 +171,8 @@ export function createReadTool(options: ReadToolOptions = {}): ToolRegistration<
 /**
  * One image block, prepared by `processor` or, without one, as it is when its format is inline and it fits the limits
  * (its size is checked before reading it, its dimensions from its header); otherwise an error result saying why. What happened to the image is an `info` diagnostic, so programs get the
- * bare `ImageContent`. A model without image input sees pi-ai's placeholder instead; a diagnostic says so.
+ * bare `ImageContent`. A model without image input sees pi-ai's placeholder instead, decided per request; `details`
+ * names it for UIs.
  */
 async function readImage(
 	reader: BinaryReader,
@@ -154,7 +180,7 @@ async function readImage(
 	path: string,
 	mimeType: string,
 	processor: ImageProcessor | undefined,
-	{ vision, limits }: ImageModel,
+	{ limits, imageUnsupportedByModel }: ImageModel,
 	context: Context,
 ): Promise<ToolExecutionResult<ReadToolDetails>> {
 	let image: { readonly data: string; readonly mimeType: string };
@@ -165,15 +191,7 @@ async function readImage(
 		if (prepared === undefined)
 			return imageError(`${path} is an image (${mimeType}) that cannot be prepared for the model`);
 		image = prepared;
-		if (prepared.convertedFrom !== undefined)
-			notes.push(`Converted from ${prepared.convertedFrom} to ${prepared.mimeType}.`);
-		if (prepared.resized !== undefined) {
-			const { from, to } = prepared.resized;
-			const scale = (from.width / to.width).toFixed(2);
-			notes.push(
-				`Resized from ${from.width}x${from.height} to ${to.width}x${to.height}. Multiply coordinates by ${scale} to map them to the original.`,
-			);
-		}
+		notes.push(...preparedNotes(prepared));
 	} else {
 		if (!INLINE_IMAGE_TYPES.has(mimeType)) {
 			return imageError(
@@ -196,32 +214,35 @@ async function readImage(
 		}
 		image = { data: toBase64(bytes), mimeType };
 	}
-	if (!vision) notes.push("The current model does not support images; it sees a placeholder instead.");
 	const diagnostics: ToolDiagnostic[] = [
-		{ severity: "info", code: "image", message: [`Read image file [${image.mimeType}].`, ...notes].join(" ") },
+		{
+			severity: "info",
+			code: "image",
+			message: [`Read image file ${path} [${image.mimeType}].`, ...notes].join(" "),
+		},
 	];
 	const block = { type: "image" as const, data: image.data, mimeType: image.mimeType };
-	return { output: [block], structuredOutput: block, diagnostics };
+	return {
+		output: [block],
+		structuredOutput: block,
+		...(imageUnsupportedByModel === undefined ? {} : { details: { imageUnsupportedByModel } }),
+		diagnostics,
+	};
 }
 
-/** What the conversation's model takes: whether images, and within which limits. */
-type ImageModel = { readonly vision: boolean; readonly limits: ImageLimits };
+/** The conversation's model as images see it: its limits, and its id if it has no image input. */
+type ImageModel = { readonly limits: ImageLimits; readonly imageUnsupportedByModel?: string };
 
 /**
- * The conversation model's image input: `DEFAULT_IMAGE_LIMITS` overridden by its `inputLimits.images.resize`. Without
- * a resolvable model, it counts as one that takes images within the defaults.
+ * The conversation model's image limits (`imageLimits`), and its id if it has no image input. Without a resolvable
+ * model, the defaults and no id.
  */
 async function imageModel(api: ToolExecutionApi, context: Context): Promise<ImageModel> {
 	const ref = (await api.agent(context)).model;
 	const model = ref === undefined ? undefined : api.models.getModel(ref.provider, ref.modelId);
-	const resize = model?.inputLimits?.images?.resize;
 	return {
-		vision: model?.input.includes("image") ?? true,
-		limits: {
-			maxWidth: resize?.maxWidth ?? DEFAULT_IMAGE_LIMITS.maxWidth,
-			maxHeight: resize?.maxHeight ?? DEFAULT_IMAGE_LIMITS.maxHeight,
-			maxBytes: resize?.maxBytes ?? DEFAULT_IMAGE_LIMITS.maxBytes,
-		},
+		...(model === undefined || model.input.includes("image") ? {} : { imageUnsupportedByModel: model.id }),
+		limits: imageLimits(model),
 	};
 }
 
@@ -238,6 +259,7 @@ async function readText(
 	path: string,
 	offset: number | undefined,
 	limit: number | undefined,
+	limits: ReadLimits,
 	context: Context,
 ) {
 	const startLine = offset ? Math.max(0, offset - 1) : 0;
@@ -279,9 +301,9 @@ async function readText(
 		bytes: empty ? 0 : scan.selectedBytes,
 	};
 	const firstBytes = getOrThrow(await reader.read(0, 3, context));
-	const head = empty ? "" : await readHead(reader, scan.start, scan.end, startsWithBom(firstBytes), context);
+	const head = empty ? "" : await readHead(reader, scan.start, scan.end, startsWithBom(firstBytes), limits, context);
 
-	const { content: headText, ...truncation } = truncateHeadOf(head, totals);
+	const { content: headText, ...truncation } = truncateHeadOf(head, totals, limits);
 	const diagnostics: ToolDiagnostic[] = [];
 	let outputText = headText;
 	let details: ReadToolDetails | undefined;
@@ -291,18 +313,18 @@ async function readText(
 		const integral = Number.isInteger(startLine);
 		const lineBytes = new TextEncoder().encode(integral ? (head.split("\n")[0] ?? "") : "");
 		const lineSize = integral ? scan.firstLineBytes : 0;
-		const end = characterEnd(lineBytes, DEFAULT_MAX_BYTES);
+		const end = characterEnd(lineBytes, limits.maxBytes);
 		outputText = new TextDecoder().decode(lineBytes.subarray(0, end));
 		diagnostics.push({
 			severity: "warn",
 			code: "truncated",
-			message: `Line ${startLineDisplay} is ${formatSize(lineSize)}, exceeds the ${formatSize(DEFAULT_MAX_BYTES)} limit; showing its first ${formatSize(end)}. Use bash: sed -n '${startLineDisplay}p' ${path} | tail -c +${end + 1}`,
+			message: `Line ${startLineDisplay} is ${formatSize(lineSize)}, exceeds the ${formatSize(limits.maxBytes)} limit; showing its first ${formatSize(end)}. Use bash: sed -n '${startLineDisplay}p' ${path} | tail -c +${end + 1}`,
 		});
 		details = { truncation: { ...truncation, outputBytes: end, outputLines: 1 } };
 	} else if (truncation.truncated) {
 		const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
 		const nextOffset = endLineDisplay + 1;
-		const limitText = truncation.truncatedBy === "lines" ? "" : ` (${formatSize(DEFAULT_MAX_BYTES)} limit)`;
+		const limitText = truncation.truncatedBy === "lines" ? "" : ` (${formatSize(limits.maxBytes)} limit)`;
 		diagnostics.push({
 			severity: "info",
 			code: "truncated",

@@ -11,13 +11,17 @@ import type { ChordError } from "../../src/data/index.ts";
 import { createHost, defineFacet, type FacetHost, type HostError, type StoreSelf } from "../../src/host/index.ts";
 import { eq } from "../../src/store/expression.ts";
 import { json } from "../../src/store/json-column.ts";
-import { LiveQuery, QueryRefresh } from "../../src/store/live-query.ts";
+import { LiveQuery } from "../../src/store/live-query.ts";
 import { query } from "../../src/store/query.ts";
+import { Read } from "../../src/store/read.ts";
+import { ReadRefresh, Reads } from "../../src/store/reads.ts";
 import type { Step } from "../../src/store/step.ts";
 import type { ChordStore } from "../../src/store/store.ts";
 import { defineTable } from "../../src/store/table.ts";
+import { COUNTS_COMPILES } from "../sqlite/helpers.ts";
 import {
 	changesOf,
+	compileCountingStore,
 	delivered,
 	expectCollected,
 	flushed,
@@ -129,9 +133,12 @@ describe("activation", () => {
 		await host.load([{ name: "@test/app", facet: defineFacet((h) => serveBoard(h, 3)) }], context);
 		const refused = (await rejection(host.get(Board, {}, context))) as ChordError;
 		expect(refused.message).toContain("stored at version 9");
-		expect(errors.map((error) => [error.kind, "failure" in error ? error.failure.kind : ""])).toEqual([
-			["activation_failed", "broken"],
-		]);
+		expect(
+			errors.map((error) => [
+				error.kind,
+				error.kind === "activation_failed" || error.kind === "object_failed" ? error.failure.kind : "",
+			]),
+		).toEqual([["activation_failed", "broken"]]);
 		await host.close(context);
 		await store.close(context);
 	});
@@ -196,6 +203,22 @@ describe("publication", () => {
 		await store.close(context);
 	});
 
+	// D83: with a bound `LIMIT ?`, SQLite compiled the run's statement again at every commit.
+	it.skipIf(!COUNTS_COMPILES)(
+		"a commit's run compiles no statement: the query's is prepared once (cost guard; skipped where node:sqlite has no setAuthorizer)",
+		async () => {
+			const { store, compiles } = await compileCountingStore();
+			const { board: b, host } = await board(store);
+			// The first commits prepare each statement a commit uses (the probes of a full window and of its row past it).
+			for (let id = 1; id < 7; id++) await b.put({ id, text: "a" }, context);
+			const before = compiles();
+			for (let id = 7; id < 12; id++) await b.put({ id, text: "b" }, context);
+			expect([ids(b.items.value), compiles() - before]).toEqual([[11, 10, 9], 0]);
+			await host.close(context);
+			await store.close(context);
+		},
+	);
+
 	it("a commit writing another table runs no query and publishes nothing (cost guard)", async () => {
 		const store = await memoryStore();
 		const { board: b, host, context: counting, counts } = await board(store);
@@ -210,9 +233,10 @@ describe("publication", () => {
 		await b.put({ id: 1, text: "a" }, counting);
 		const touching = [statements() - before[0]!, runs() - before[1]!];
 		await delivered();
-		// The same one-row put: the touching commit costs one query, one statement more.
+		// The same one-row put: the touching commit costs one query and two statements more (slice 14 §3.3: a `put`
+		// of a row not in the window asks the keyed probe first, and it finds the row).
 		expect(other[1]).toBe(0);
-		expect(touching).toEqual([other[0]! + 1, 1]);
+		expect(touching).toEqual([other[0]! + 2, 1]);
 		expect(calls).toHaveLength(1);
 		watch.stop();
 		await host.close(context);
@@ -312,7 +336,7 @@ describe("failure", () => {
 				],
 			],
 		});
-		expect(errors.map((error) => [error.kind, "table" in error ? error.table : ""])).toEqual([
+		expect(errors.map((error) => [error.kind, error.kind === "query_failed" ? error.query : ""])).toEqual([
 			["query_failed", "items"],
 		]);
 		// The object stays live: only the member failed.
@@ -334,21 +358,61 @@ describe("memory", () => {
 		await host.close(context);
 		await store.close(context);
 	});
+
+	it("keeps none of the stored rows its runs fetched while it shows them", async () => {
+		// node:sqlite returns each row as a dictionary-mode object (256 B for two columns): the read keeps their keys,
+		// the value its decoded rows, and the comparison of the next run their values.
+		const fetched: WeakRef<object>[] = [];
+		const fetch = Read.prototype.fetch;
+		Read.prototype.fetch = async function (this: Read, ...args: Parameters<Read["fetch"]>) {
+			const run = await fetch.apply(this, args);
+			if (run.kind === "rows") for (const row of run.result.rows) fetched.push(new WeakRef(row));
+			return run;
+		};
+		try {
+			const store = await memoryStore();
+			const { board: reference, host } = await board(store);
+			for (const id of [1, 2, 3]) await reference.put({ id, text: `t${id}` }, context);
+			await reference.rename({ id: 2, text: "two" }, context);
+			expect(fetched.length).toBeGreaterThan(3);
+			await expectCollected(...fetched);
+			const shown = reference.items.value;
+			expect(shown).toEqual([
+				{ id: 3, text: "t3" },
+				{ id: 2, text: "two" },
+				{ id: 1, text: "t1" },
+			]);
+			// An unchanged row is still the same object in the next frame.
+			await reference.put({ id: 4, text: "t4" }, context);
+			expect(reference.items.value[1]).toBe(shown[0]);
+			await host.close(context);
+			await store.close(context);
+		} finally {
+			Read.prototype.fetch = fetch;
+		}
+	});
 });
 
 describe("a refresh applied again", () => {
 	it("adopts its last application's runs only: a grouped commit that rolled back applies again alone", async () => {
 		const adopted: unknown[] = [];
 		let runs = 0;
-		// Stubs: the refresh only calls a query's rerun and adopt, and hands the step through.
+		// Stubs: the refresh takes the reads over the written table from the index, runs and adopts them, and hands the
+		// step through (a read without a result is never skipped: its refresh runs it).
 		const stub = {
-			rerun: async () => ({ kind: "rows", rows: ++runs }),
+			plan: { uses: [{ table: "t" }], table: "t" },
+			what: { kind: "count" },
+			refresh: async () => ({ kind: "count", count: ++runs }),
+			ran: () => {},
+			discard: () => {},
 			adopt: (run: unknown) => void adopted.push(run),
-		} as unknown as LiveQuery;
-		const refresh = new QueryRefresh([stub], context);
+		} as unknown as Read;
+		const reads = new Reads();
+		reads.add(stub);
+		const refresh = new ReadRefresh(reads, ["t"], () => [{ table: "t", kind: "bulk", assigned: undefined }], context);
 		await refresh.write.apply({} as Step);
 		await refresh.write.apply({} as Step);
 		refresh.adopt();
-		expect(adopted).toEqual([{ kind: "rows", rows: 2 }]);
+		expect(adopted).toEqual([{ kind: "count", count: 2 }]);
 	});
 });

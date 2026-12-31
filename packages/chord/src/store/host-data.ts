@@ -14,6 +14,7 @@ import type { JsonValue } from "../json.ts";
 import type { SqliteValue } from "../sqlite/index.ts";
 import { applyWrite } from "./applier.ts";
 import { ARCHIVE_FORMAT, type ArchivePart, checkPart } from "./archive.ts";
+import { changedKeysOf } from "./cache-step.ts";
 import { createDocument, type DocumentRecord, listHostRecords, retireDocument } from "./engine.ts";
 import { hostColumn, StoreExport } from "./export.ts";
 import { each } from "./import.ts";
@@ -298,10 +299,9 @@ export async function hostDataOwners(
 	const chord = store as ChordStore;
 	const kind = kindOfKey(key);
 	const owners = new Set<string>();
-	const ownerOf = (table: string) => table.slice(0, table.indexOf(":"));
 	for (const record of chord.tables.values())
-		if (hostColumn(record, kind) !== undefined) owners.add(ownerOf(record.table));
-	for (const { write } of archive?.tables ?? []) owners.add(ownerOf(write.table));
+		if (hostColumn(record, kind) !== undefined) owners.add(tableOwner(record.table));
+	for (const { write } of archive?.tables ?? []) owners.add(tableOwner(write.table));
 	for (const { record } of archive?.documents ?? []) owners.add(record.owner);
 	const rows = await chord.read(
 		(executor) =>
@@ -339,17 +339,19 @@ export async function importHostData(
 
 /**
  * Deletes the data of host `key` (canonical) from `store` in one commit: every record whose `host` is the key retired,
- * every row holding it in a `host(...)` column of its kind deleted (`deleteWhere`, counted). Internal, as import.
+ * every row holding it in a `host(...)` column of its kind deleted (`deleteWhere`, counted); with `owners`, only the
+ * records and tables of those owners (object types). Internal, as import.
  */
 export async function deleteHostData(
 	store: Store,
 	key: string,
 	commit: HostCommit,
 	context: Context,
+	owners?: ReadonlySet<string>,
 ): Promise<HostDataCounts> {
 	let counts: HostDataCounts = { documents: 0, rows: 0 };
 	const apply = async (step: Step, writes: StoreWrite[]): Promise<void> => {
-		counts = await removeHostData(step, key, writes);
+		counts = await removeHostData(step, key, writes, owners);
 	};
 	await commitOperation(store, apply, commit, context);
 	return counts;
@@ -449,6 +451,9 @@ async function importTable(
 	const column = hostColumn(record, kindOfKey(source));
 	if (column === undefined) throw invalid("args", `${what}: no host column of ${kindOfKey(source)} here`);
 	const exists = `SELECT 1 AS found FROM ${quote(write.table)} WHERE ${record.key.map((name) => `${quote(name)} = ?`).join(" AND ")}`;
+	// A cache of the table reads back the keys the import puts (ERNDL-1354).
+	const cache = step.cached(write.table);
+	const changed = cache === undefined ? undefined : step.changedKeys(cache);
 	for (const put of placed) {
 		if (put.row[column] !== plan.target) {
 			throw invalid("args", `${what}: a row that does not belong to ${plan.target}`);
@@ -459,6 +464,7 @@ async function importTable(
 		if ((await step.get(exists, ...key)) !== undefined) {
 			throw invalid("args", `${what}: a row with key ${JSON.stringify(key)} exists (of another address)`);
 		}
+		changed?.set(JSON.stringify(key), key);
 		await applyWrite(step, put, what);
 		step.rows++;
 		writes.push(put);
@@ -466,12 +472,24 @@ async function importTable(
 	return placed.length;
 }
 
-/** Retires the records of host `key` and deletes its rows in `step`, recording the writes; returns the counts. */
-async function removeHostData(step: Step, key: string, writes: StoreWrite[]): Promise<HostDataCounts> {
-	const records = await listHostRecords(step, key, 0, Number.MAX_SAFE_INTEGER);
+/**
+ * Retires the records of host `key` and deletes its rows in `step`, recording the writes; with `owners`, only those
+ * owners' records and tables. Returns the counts.
+ */
+async function removeHostData(
+	step: Step,
+	key: string,
+	writes: StoreWrite[],
+	owners?: ReadonlySet<string>,
+): Promise<HostDataCounts> {
+	const all = await listHostRecords(step, key, 0, Number.MAX_SAFE_INTEGER);
+	const records = owners === undefined ? all : all.filter(({ owner }) => owners.has(owner));
 	for (const { id, revision } of records) writes.push(...(await retireDocument(id, revision).apply(step)));
 	let rows = 0;
 	for (const [table, column] of hostTables(step, kindOfKey(key))) {
+		if (owners !== undefined && !owners.has(tableOwner(table))) continue;
+		// A cache of the table reads back the keys the delete changes, selected before it (ERNDL-1354).
+		await changedKeysOf(step, table, step.table(table)!.key, column, key);
 		const count = await step.runCounted(`DELETE FROM ${quote(table)} WHERE ${quote(column)} = ?`, key);
 		step.rows += count;
 		rows += count;
@@ -488,6 +506,11 @@ async function hasHostData(step: Step, key: string): Promise<boolean> {
 		if (found !== undefined) return true;
 	}
 	return false;
+}
+
+/** The owner (object type) of table `table`, from its SQL name `<owner>:<table>`. */
+export function tableOwner(table: string): string {
+	return table.slice(0, table.indexOf(":"));
 }
 
 /** The recorded tables with a `host(...)` column of `kind`, with that column's name. */

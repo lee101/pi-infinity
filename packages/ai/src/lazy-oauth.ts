@@ -2,7 +2,7 @@ import { registerBundledOAuthFlowLoaders } from "./auth/oauth/load.ts";
 
 /**
  * Registers OAuth flow loaders with literal dynamic imports, for Node bundles
- * that split at dynamic imports (esbuild `splitting`, Chord's worker base):
+ * that split at dynamic imports (esbuild `splitting`, a worker bundle):
  * each flow lands in a chunk loaded on its first use, inside the bundle.
  * Without it, pi-ai imports the flows through a variable specifier that
  * bundlers cannot follow, so a bundle loads them from pi-ai's own files.
@@ -14,6 +14,8 @@ export function registerLazyOAuthFlows(): void {
 		openaiCodex: async () => (await import("./auth/oauth/openai-codex.ts")).openaiCodexOAuth,
 		openaiChatGPT: async () => (await import("./auth/oauth/openai-chatgpt.ts")).openaiChatGPTOAuth,
 		githubCopilot: async () => (await import("./auth/oauth/github-copilot.ts")).githubCopilotOAuth,
+		googleAiUltra: async (client) =>
+			(await import("./auth/oauth/google-ai-ultra.ts")).createGoogleAiUltraOAuth(client),
 		openrouter: async () => (await import("./auth/oauth/openrouter.ts")).openRouterOAuth,
 		kimiCoding: async () => (await import("./auth/oauth/kimi-coding.ts")).kimiCodingOAuth,
 		meta: async () => (await import("./auth/oauth/meta.ts")).metaOAuth,

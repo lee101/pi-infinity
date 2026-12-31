@@ -1,49 +1,140 @@
-// The provider side of one origin on a link (§3, §22, W1; decision "Relay flow control per origin"): the holds the
-// peer sent for that origin, served here or relayed, by their ids; the calls on them, at most this side's N at once;
-// and the window: at most K unacknowledged `bound` and `state` messages of this host's own, with what waits meanwhile
-// (a call's answer sends the waiting state first, past the window), and the sender of every message in flight, so each
-// `ack` reaches the host that sent its message. A served call's method runs under the call's carrier (slice 9).
+// The provider side of one origin on a link (§3, §22, W1; decision "Relay flow control per origin"): the holds the peer
+// sent for that origin, served here or relayed, by their ids; the calls on them, at most this side's N at once (none on
+// a trusted link), relayed ones waiting for their upstream link's window; the window: at most K unacknowledged `bound`
+// and `state` messages of this host's own, with what waits meanwhile, and past it only a hold's first `bound` (decision
+// "Answers go past the window") and a call's answer, each after the waiting state; the sender of every message in
+// flight, so each `ack` reaches the host that sent its message; and events (decision "Events: fire-and-forget
+// members"), with a window of their own: at most `eventWindow` of this host's `event` messages unacknowledged (a full
+// window drops a flush's events) and a FIFO of tickets naming each message's sender. A served call's method runs under
+// the call's carrier (slice 9).
 
 import type { TelemetryContext } from "@earendil-works/pi-telemetry";
-import { type Context, withAbortSignal } from "../context/index.ts";
-import { ChordError, isChordError, type Principal } from "../data/index.ts";
-import { asRemoteOldWork, type Caller } from "../host/internal.ts";
+import { type Context, type ContextKey, withAbortSignal } from "../context/index.ts";
+import { ChordError, type FailureCause, isChordError, type Principal } from "../data/index.ts";
+import { asChordError, stackless } from "../data/internal.ts";
+import {
+	asRemoteOldWork,
+	CALL_CHAIN,
+	type CallNode,
+	type EventEntry,
+	type EventFlush,
+	type EventSender,
+	revoked,
+} from "../host/internal.ts";
 import {
 	type BoundEntry,
 	type ConsumerMessage,
 	DeflatedPart,
+	errorFromWire,
+	jsonPart,
 	type Message,
+	NO_FOLLOW_SET,
 	type OriginMessage,
 	oversized,
 	type ProviderMessage,
 	parsePayload,
 	payloadPart,
 	type StateEntry,
+	type WireEvent,
 	wireError,
 } from "../link/internal.ts";
-import { type OpenSpan, parentOf } from "../telemetry.ts";
-import { Hold } from "./hold.ts";
+import { appended, NO_ITEMS } from "../lists.ts";
+import { parentOf } from "../telemetry.ts";
+import { Hold, type HoldCaller } from "./hold.ts";
 import type { HostLink } from "./host-link.ts";
-import { type RelayedHold, relayEnded } from "./relay.ts";
+import { endAll, RelayedCall, type RelayedHold } from "./relay.ts";
 
 /**
- * A call being handled: on a hold served here, with whether its result carries byte segments and the abort of its
- * handler's context; or relayed, its reply forwarded from upstream.
+ * A call being handled: on a hold served here (`ServedCall`), or relayed, waiting for or forwarded to its upstream
+ * link, its reply forwarded from there.
  */
-type RunningCall =
-	| { readonly kind: "served"; readonly hold: Hold; readonly bytes: boolean; readonly abort: AbortController }
-	/** `span`: its `chord.relay` span while its reply is awaited, when this host records. */
-	| { readonly kind: "relayed"; readonly hold: RelayedHold; span?: OpenSpan<"chord.relay"> };
+type RunningCall = ServedCall | RelayedCall;
 
-/** Who sent a `bound` or `state` message in flight: this host, or the upstream link a relay forwarded it from. */
-type Sender = "local" | HostLink;
+/**
+ * A call on a hold served here: whether its result carries byte segments, the abort of its handler's context, and
+ * that context itself, which is its node of the call chain (no allocation per call, as a method's ctx): a commit under
+ * the call marks it (`committed`), so an unbind for its object's failure, a denial included, leaves it to answer
+ * from the instance it runs on (`unboundByFailure`).
+ */
+class ServedCall implements CallNode, Context {
+	readonly kind = "served";
+	readonly hold: Hold;
+	readonly bytes: boolean;
+	readonly abort = new AbortController();
+	/** It runs on no attempt here: its handler's ctx does (`CallNode.on`). */
+	readonly on = undefined;
+	/** Its handler's context below the chain: its scope under its abort. */
+	readonly #context: Context;
+	/** Set once a commit under it passed the seal fence. */
+	#committed = false;
+
+	constructor(hold: Hold, bytes: boolean, scope: Context) {
+		this.hold = hold;
+		this.bytes = bytes;
+		this.#context = withAbortSignal(this.abort.signal, scope);
+	}
+
+	get abortSignal(): AbortSignal | undefined {
+		return this.#context.abortSignal;
+	}
+
+	get telemetry(): Context["telemetry"] {
+		return this.#context.telemetry;
+	}
+
+	value<T>(key: ContextKey<T>): T | undefined {
+		// Its own chain node: the key's type is `CallNode`, which this is.
+		if (key.token === CALL_CHAIN.token) return this as unknown as T;
+		return this.#context.value(key);
+	}
+
+	toString(): string {
+		return `${this.#context}.Served`;
+	}
+
+	/** The chain of its scope: another host's old work, or none. */
+	up(): CallNode | undefined {
+		return this.#context.value(CALL_CHAIN);
+	}
+
+	/** Whether a commit under it passed the seal fence. */
+	get committed(): boolean {
+		return this.#committed;
+	}
+
+	commit(): void {
+		if (this.#committed) return;
+		this.#committed = true;
+		this.up()?.commit();
+	}
+}
+
+/**
+ * Who sent a `bound` or `state` message in flight: this host, the upstream link a relay forwarded a `state` from, or
+ * for a relayed `bound` that link and the holds it bound (their queued calls go before its `ack` does: `#ack`).
+ */
+type Sender =
+	| { readonly kind: "local" }
+	| { readonly kind: "state"; readonly from: HostLink }
+	| { readonly kind: "bound"; readonly from: HostLink; readonly holds: readonly number[] };
+
+/** Who sent an `event` message in flight (its ticket): this host, or the upstream link a relay forwarded it from. */
+type EventTicket = { readonly kind: "local" } | { readonly kind: "relayed"; readonly from: HostLink };
+
+/** The answer of a relayed call still waiting for the upstream window when its hold's new `bound` is acknowledged. */
+const REBOUND = (hold: RelayedHold): ChordError =>
+	stackless({ code: "unavailable", message: `hold ${hold.id}: rebound` });
+
+/** This host's own message in flight, a sender and a ticket alike: shared. */
+const LOCAL = { kind: "local" } as const;
 
 /** A relaying origin: its number on upstream links, and the open upstream links it relayed holds to. */
 type Relay = { readonly origin: number; readonly links: Set<HostLink> };
 
 /**
- * At most this many of this host's own `bound` and `state` messages unacknowledged per origin; past it only the waiting
- * state a call's answer sends first.
+ * At most this many of this host's own `bound` and `state` messages unacknowledged per origin; past it only a turn's
+ * first bindings and a call's answer, each with the one waiting-state message it sends first: at most two messages per
+ * `hold` the consumer sent (design §3, invariant 2).
  */
 const WINDOW = 2;
 
@@ -51,38 +142,66 @@ const WINDOW = 2;
  * The provider side of one origin on a link. Ids are the origin's; a message naming an id this side does not know is
  * ignored (Q1), one reusing a live id is a protocol error, and so are more concurrent calls than this side announced.
  * This host's own `bound` and `state` messages go through the window: locally served holds wait while it is full
- * (their ops in their members' pending queues, their bindings for the next slot); a call's answer, its own or a
- * relayed one, sends the waiting state first. A relay forwards upstream messages at once (each upstream host keeps its
- * own window for the origin it sees), so a slow consumer stalls only its origin.
+ * (their ops in their members' pending queues, their rebindings for the next slot). Past it go, counted like any other,
+ * a hold's first `bound` (the holds that bind for the first time in one turn share one) and a call's answer, each after
+ * the waiting state. A relay forwards upstream messages at once (each upstream host keeps its own window for the origin
+ * it sees), so a slow consumer stalls only its origin; its upstream holds of a hold whose first `bound` it forwarded,
+ * even empty, are marked `rebind`, which the upstream host binds under its window.
  */
-export class ProviderSide {
+export class ProviderSide implements EventSender {
 	readonly link: HostLink;
 	/** Whose work this side serves: 0 for the peer's own, a relay's number for one of its downstream links. */
 	readonly origin: number;
 	readonly #calls = new Map<number, RunningCall>();
 	readonly #entries = new Map<number, Hold | RelayedHold>();
-	readonly #limit: number;
+	/** The call window this side announced (`undefined`: none, on a trusted link). */
+	readonly #limit: number | undefined;
 	/** The sender of each `bound` and `state` message in flight, in order: the consumer acknowledges in order. */
 	readonly #sent: Sender[] = [];
 	/** This host's own messages in flight. */
 	#inFlight = 0;
+	/**
+	 * The served holds with a binding fence not acknowledged yet (design §22): each drops its fences as the `ack`s of
+	 * this host's own messages arrive. Only holds that rebind are ever in it, and only until their `bound` is
+	 * acknowledged.
+	 */
+	readonly #fenced = new Set<Hold>();
 	/** How many of this host's own `bound` and `state` messages it sent, and how many its consumer acknowledged. */
 	#ownSent = 0;
 	#ownAcked = 0;
 	/** The holds the current batch touched, in order; its flush sends or queues them. */
-	#touched: Hold[] = [];
+	#touched: readonly Hold[] = NO_ITEMS;
 	/** Holds whose ops wait in their pending queues for a slot. */
 	readonly #waiting = new Set<Hold>();
-	/** Holds waiting for a slot to send their first binding. */
+	/** Holds waiting for a slot to send a rebinding. */
 	readonly #binding = new Set<Hold>();
-	/** The waiting bindings take the next slot: the last one went to waiting state while they waited. */
+	/** Holds whose first binding goes in this turn's `bound`, past the window. */
+	readonly #answering = new Set<Hold>();
+	/** Whether the turn's answers are scheduled: one microtask per turn, however often its set empties meanwhile. */
+	#answersScheduled = false;
+	/** The end of a turn that bound holds for the first time (`#sendAnswers`): one function, no closure per turn. */
+	readonly #answerTurn = (): void => this.#sendAnswers();
+	/** The waiting rebindings take the next slot: the last one went to waiting state while they waited. */
 	#bindingTurn = false;
 	/** Set once a hold of this origin is relayed. */
 	#relay: Relay | undefined;
 	/** When state began waiting for a slot (`performance.now()`), while some waits: `chord.backpressure.wait`. */
 	#waitingSince: number | undefined;
+	/** The event flush's entries for this origin's holds served here, until it sends them (`sendEvents`). */
+	#events: readonly WireEvent[] = NO_ITEMS;
+	/** The sender of each `event` message of this origin in flight, in order: an event `ack` consumes the first ones. */
+	readonly #tickets: EventTicket[] = [];
+	/** This host's own `event` messages in flight: at most the host's `eventWindow`. */
+	#eventsInFlight = 0;
+	/** The end of a batch that touched its holds (`#flush`): one function for every batch, no closure per batch. */
+	readonly #flushBatch = (context: Context): void => this.#flush(context);
+	/**
+	 * Whom the holds of a link other than the parent act for: the link's principal, the peer's incarnation and the web
+	 * origin the link was admitted from.
+	 */
+	#linkCaller: HoldCaller | undefined;
 
-	constructor(link: HostLink, origin: number, limit: number) {
+	constructor(link: HostLink, origin: number, limit: number | undefined) {
 		this.link = link;
 		this.origin = origin;
 		this.#limit = limit;
@@ -107,9 +226,16 @@ export class ProviderSide {
 			case "retry":
 				this.#entries.get(message.hold)?.retry(message);
 				break;
+			case "follow":
+				this.#entries.get(message.hold)?.follow(message.members, message.n);
+				break;
 			case "ack":
-				this.#ack();
+				if (message.events === undefined) this.#ack();
+				else this.#eventAck(message.events);
 				this.#settle();
+				break;
+			case "principal":
+				this.#holdsActAs(message.holds, message.principal as Principal);
 				break;
 		}
 	}
@@ -122,23 +248,31 @@ export class ProviderSide {
 		const closing = this.link.host.closing;
 		const entries = [...this.#entries.values()];
 		this.#entries.clear();
-		const closed = new ChordError({ code: "unavailable", message: "the link closed" });
+		const closed = stackless({ code: "unavailable", message: "the link closed" });
+		const relayed: RelayedCall[] = [];
 		for (const call of this.#calls.values()) {
 			if (call.kind === "served") call.abort.abort(closed);
-			else if (call.span !== undefined) relayEnded(call.span, undefined);
+			else relayed.push(call);
 		}
 		this.#calls.clear();
+		// Relayed calls end with their upstream windows (`unrelay` below): `closed` aborts them upstream.
+		endAll(relayed);
 		// While the host closes, it ends its objects itself.
 		for (const entry of entries) {
 			if (entry.kind === "served" && !closing) entry.release();
 			else entry.drop();
 		}
-		// A batch flushing later finds nothing of this side.
-		this.#touched = [];
+		// A batch, an event flush or a turn's answers running later find nothing of this side.
+		this.#touched = NO_ITEMS;
+		this.#events = NO_ITEMS;
+		this.#answering.clear();
 		const relay = this.#relay;
 		if (relay === undefined) return;
 		this.link.host.relays.delete(relay.origin);
-		for (const link of relay.links) link.send({ kind: "closed", origin: relay.origin });
+		for (const link of relay.links) {
+			link.send({ kind: "closed", origin: relay.origin });
+			link.consumer.unrelay(relay.origin);
+		}
 	}
 
 	/** Sends `message` on the link with this origin. */
@@ -153,9 +287,48 @@ export class ProviderSide {
 	revokeUnbound(revoked: (principal: Principal) => boolean, error: ChordError): void {
 		for (const hold of [...this.#entries.values()]) {
 			// A hold arriving on a link acts for a principal: the link's, or one its parent named.
-			if (!revoked(hold.caller.principal!)) continue;
+			if (!revoked(hold.caller.principal)) continue;
 			if (hold.kind === "served" && hold.unbound) hold.end(error);
 			else if (hold.kind === "relayed" && hold.waiting) hold.revoked(error);
+		}
+	}
+
+	/** The link's peer is `principal` from now on: every hold on it acts for it, relayed ones at their hosts too. */
+	actAs(principal: Principal): void {
+		if (this.#linkCaller === undefined) return;
+		this.#linkCaller.principal = principal;
+		this.#tellRoutes(this.#entries.values(), principal);
+	}
+
+	/** A `principal` message of the parent: the holds `ids` name act for `principal` from now on (unknown ids: Q1). */
+	#holdsActAs(ids: readonly number[], principal: Principal): void {
+		const holds: (Hold | RelayedHold)[] = [];
+		for (const id of ids) {
+			const hold = this.#entries.get(id);
+			if (hold === undefined) continue;
+			hold.caller.principal = principal;
+			holds.push(hold);
+		}
+		this.#tellRoutes(holds, principal);
+	}
+
+	/**
+	 * Tells the hosts behind this one's routes that those of `holds` relayed to them act for `principal`, one message per
+	 * link, which follows each `hold` it names. One on no link now names its principal when it is held again; a parent
+	 * reads none.
+	 */
+	#tellRoutes(holds: Iterable<Hold | RelayedHold>, principal: Principal): void {
+		const told = new Map<HostLink, number[]>();
+		for (const hold of holds) {
+			const upstream = hold.kind === "relayed" ? hold.upstream : undefined;
+			if (upstream?.role !== "route") continue;
+			const ids = told.get(upstream);
+			if (ids === undefined) told.set(upstream, [hold.id]);
+			else ids.push(hold.id);
+		}
+		// A relayed hold implies the relay's number.
+		for (const [link, ids] of told) {
+			link.send({ kind: "principal", origin: this.#relay!.origin, holds: ids, principal });
 		}
 	}
 
@@ -177,11 +350,14 @@ export class ProviderSide {
 
 	/**
 	 * A message from upstream link `from` for this origin's relayed holds, forwarded with this origin: `bound` and
-	 * `state` join the window's senders (their `ack` goes back to `from`), a reply ends its call (after this host's own
-	 * waiting state: `reply`), `gone` forgets its hold. A link answers only for what was relayed over it: an entry, a
-	 * notice or a reply naming a hold (or a call) this origin did not relay over `from` is dropped (Q1); a `bound` or
-	 * `state` left without entries is acknowledged to `from` at once. Parts travel unchecked and unparsed: the end that
-	 * parses a part checks it against its own link's limits.
+	 * `state` join the window's senders (their `ack` goes back to `from`), a `bound` carrying a downstream hold's first
+	 * binding after this host's own waiting state, a reply ends its call (after that state too: `reply`), `gone` forgets
+	 * its hold. A hold's calls still waiting for the upstream window are rejected before its `loading` (`unavailable`:
+	 * they carry the old binding's method indexes; its forwarded ones are kept), `failed` or `gone` (with that cause) is
+	 * forwarded. A link answers only for what was relayed over it: an entry, a notice or a reply naming a hold (or a
+	 * call) this origin did not relay over `from` is dropped (Q1); a `bound` or `state` left without entries is still
+	 * forwarded, empty, so the downstream's acks, in order, stay the only credit (as for events). Parts travel unchecked
+	 * and unparsed: the end that parses a part checks it against its own link's limits.
 	 */
 	forward(message: ConsumerMessage, from: HostLink): void {
 		const relay = this.#relay;
@@ -190,12 +366,31 @@ export class ProviderSide {
 		switch (forwarded.kind) {
 			case "bound":
 			case "state": {
+				// Forwarded also when no entry is left: acknowledged here, it would credit the upstream's oldest message of
+				// this origin, another sender's when the upstream is itself a relay (a provider behind it would push past its
+				// window). The downstream's ack of the empty message credits this one, in order.
 				const holds = this.#relayedOver<BoundEntry | StateEntry>(forwarded.holds, from);
-				if (holds.length === 0) {
-					from.send({ kind: "ack", origin: relay.origin });
-					return;
+				if (forwarded.kind === "bound") {
+					// A relayed hold whose latest upstream hold this `bound` answers is held upstream as a rebinding from now
+					// on, also when its entry is filtered here (withheld while it travelled): its provider spent the hold's
+					// first answer on it, and the empty message carries it on (invariant 2). A hold of the id upstream on
+					// another link is another hold: the `bound` answers an earlier one, released. Only the entries left show.
+					let answers = false;
+					for (const { hold: id } of forwarded.holds) {
+						const hold = this.#entries.get(id);
+						if (hold?.kind !== "relayed") continue;
+						const first = hold.answeredOver(from);
+						if (first && hold.heldOn(from)) answers = true;
+					}
+					// A downstream's first answer goes after this host's own waiting state for the origin, as a call's answer
+					// does: else the consumer would see a commit of this host in the answer before the state that carries it.
+					if (answers && this.#waiting.size > 0) this.#sendWaiting(this.link.context);
 				}
-				this.#sent.push(from);
+				const sender: Sender =
+					forwarded.kind === "bound"
+						? { kind: "bound", from, holds: holds.map(({ hold }) => hold) }
+						: { kind: "state", from };
+				this.#sent.push(sender);
 				// The entries of the message's own kind.
 				this.send(holds === forwarded.holds ? forwarded : ({ ...forwarded, holds } as typeof forwarded));
 				return;
@@ -206,16 +401,47 @@ export class ProviderSide {
 				if (call?.kind === "relayed" && call.hold.heldOn(from)) this.reply(forwarded.call, forwarded);
 				return;
 			}
+			case "event": {
+				// Forwarded at once, never dropped for congestion and never acknowledged here, also with no entry left: the
+				// downstream's acks, in order, return each ticket to its sender.
+				const events = this.#relayedOver(forwarded.events, from);
+				this.#tickets.push({ kind: "relayed", from });
+				// The entries of the message's own kind.
+				this.send(events === forwarded.events ? forwarded : ({ ...forwarded, events } as typeof forwarded));
+				return;
+			}
 			case "gone": {
 				const hold = this.#relayedHold(forwarded.hold, from);
 				if (hold === undefined) return;
+				const error = asChordError(errorFromWire(forwarded.error), `hold ${hold.id}`);
+				this.#rejectQueued(new Set([hold]), () => error);
 				hold.lost();
 				this.send(forwarded);
 				return;
 			}
-			default:
-				if (this.#relayedHold(forwarded.hold, from) !== undefined) this.send(forwarded);
+			case "failed":
+			case "loading": {
+				const hold = this.#relayedHold(forwarded.hold, from);
+				if (hold === undefined) return;
+				const error =
+					forwarded.kind === "failed"
+						? this.#failure(hold, forwarded.cause)
+						: stackless({ code: "unavailable", message: `hold ${hold.id}: rebinding` });
+				this.#rejectQueued(new Set([hold]), () => error);
+				this.send(forwarded);
+			}
 		}
+	}
+
+	/**
+	 * What the calls of relayed hold `hold` still waiting for the upstream window are answered when upstream fails it
+	 * with `cause`: its error, `forbidden/revoked` for a denial (access withdrawn under a call that waits, as under
+	 * one in flight: slice 14 §2.3).
+	 */
+	#failure(hold: RelayedHold, cause: Extract<Message, { readonly kind: "failed" }>["cause"]): ChordError {
+		const label = `hold ${hold.id}`;
+		const error = asChordError(errorFromWire(cause.error), label);
+		return cause.kind === "denied" ? revoked(label, error) : error;
 	}
 
 	/** An upstream link closed: nothing more is relayed to it, nor accepted from it. */
@@ -224,14 +450,54 @@ export class ProviderSide {
 	}
 
 	/**
-	 * The upstream link of relayed hold `hold` dropped with `error`: its calls in flight fail, the hold goes loading
-	 * downstream, and its path's next link holds it again.
+	 * The upstream link of relayed hold `hold` dropped with `error`: its calls fail, in flight or still waiting for the
+	 * upstream window (never resent), the hold goes loading downstream, and its path's next link holds it again.
 	 */
 	upstreamDropped(hold: RelayedHold, error: ChordError): void {
-		for (const [id, call] of this.#calls) {
-			if (call.hold === hold) this.reply(id, { kind: "error", call: id, error: wireError(error) });
-		}
+		this.#rejectRelayed(hold, error);
 		this.send({ kind: "loading", hold: hold.id });
+	}
+
+	/**
+	 * A route's admission holds relayed hold `hold` back with `cause` (slice 14 §2.3): its calls, in flight or waiting,
+	 * are answered with the cause's error (`forbidden/revoked` for a denial: access withdrawn under a running call), and
+	 * the hold is told `failed` with the cause.
+	 */
+	withheld(hold: RelayedHold, cause: FailureCause): void {
+		const { error } = cause;
+		this.#rejectRelayed(hold, cause.kind === "denied" ? revoked(`hold ${hold.id}`, error) : error);
+		this.send({ kind: "failed", hold: hold.id, cause: { kind: cause.kind, error: wireError(error) } });
+	}
+
+	/**
+	 * Answers `error` to every call of relayed hold `hold`, in flight or still waiting for the upstream window. The
+	 * waiting ones leave their window before any slot is counted free, so a freed slot never forwards a call being
+	 * rejected.
+	 */
+	#rejectRelayed(hold: RelayedHold, error: ChordError): void {
+		const rejected: number[] = [];
+		for (const [id, call] of this.#calls) {
+			if (call.hold !== hold || call.kind !== "relayed") continue;
+			call.unqueue();
+			rejected.push(id);
+		}
+		const answer = wireError(error);
+		for (const id of rejected) this.reply(id, { kind: "error", call: id, error: answer });
+	}
+
+	/**
+	 * Answers the calls of the relayed holds `holds` still waiting for the upstream window with `error(hold)`, in one
+	 * pass over the calls however many holds; they leave their window before any slot is counted free.
+	 */
+	#rejectQueued(holds: ReadonlySet<RelayedHold>, error: (hold: RelayedHold) => ChordError): void {
+		const rejected: RelayedCall[] = [];
+		for (const call of this.#calls.values()) {
+			if (call.kind === "relayed" && holds.has(call.hold) && call.unqueue()) rejected.push(call);
+		}
+		for (const call of rejected) {
+			const id = call.message.call;
+			this.reply(id, { kind: "error", call: id, error: wireError(error(call.hold)) });
+		}
 	}
 
 	/**
@@ -240,14 +506,26 @@ export class ProviderSide {
 	 */
 	forget(hold: Hold | RelayedHold, error?: ChordError): void {
 		if (this.#entries.get(hold.id) === hold) this.#entries.delete(hold.id);
-		const reason = error ?? new ChordError({ code: "released", message: `hold ${hold.id}: released` });
+		// Made by the first served call it aborts (most holds end with none): one reason for all of them, as before.
+		let reason = error;
+		let relayed: RelayedCall[] | undefined;
 		for (const [id, call] of this.#calls) {
 			if (call.hold !== hold) continue;
 			this.#calls.delete(id);
-			if (call.kind === "served") call.abort.abort(reason);
-			else if (call.span !== undefined) relayEnded(call.span, undefined);
+			if (call.kind === "served") {
+				reason ??= stackless({ code: "released", message: `hold ${hold.id}: released` });
+				call.abort.abort(reason);
+			} else {
+				relayed ??= [];
+				relayed.push(call);
+			}
 		}
-		if (hold.kind === "served") this.unbind(hold);
+		// The forwarded ones end upstream with the hold (its `release`, sent before this, or the upstream's `gone`).
+		if (relayed !== undefined) endAll(relayed);
+		if (hold.kind === "served") {
+			this.unbind(hold);
+			this.#fenced.delete(hold);
+		}
 		this.#settle();
 	}
 
@@ -261,57 +539,129 @@ export class ProviderSide {
 		const call = this.#calls.get(id);
 		if (call === undefined) return;
 		this.#calls.delete(id);
+		if (call.kind === "relayed") call.end(reply);
 		// At most one extra message per answer, acknowledged before the call its answer frees a slot for (one direction keeps
 		// its order): running calls and messages past the window stay within this side's N together.
 		if (this.#waiting.size > 0) this.#sendWaiting(this.link.context);
 		this.send(reply);
-		if (call.kind === "relayed" && call.span !== undefined) relayEnded(call.span, reply);
 		this.#settle();
 	}
 
 	/**
-	 * Drops this side from its link once it holds nothing: no holds, no calls, nothing in flight. Its origin's next hold
-	 * makes a new one (origins are never reused), so a long-lived link keeps records only for live work.
+	 * Drops this side from its link once it holds nothing: no holds, no calls, no state and no event messages in flight.
+	 * Its origin's next hold makes a new one (origins are never reused), so a long-lived link keeps records only for live
+	 * work.
 	 */
 	#settle(): void {
-		if (this.#entries.size === 0 && this.#calls.size === 0 && this.#sent.length === 0) this.link.drop(this);
+		if (this.#entries.size === 0 && this.#calls.size === 0 && this.#sent.length === 0 && this.#tickets.length === 0) {
+			this.link.drop(this);
+		}
 	}
 
-	/** A hold's object is live: its `bound` goes now when a slot is free, else with the next free slot's bindings. */
-	bind(hold: Hold, context: Context): void {
+	/**
+	 * An event flush's entry for served hold `hold`'s event member `member` (an index into its binding's). While
+	 * this host's event window is full for this origin it is dropped as visited (counted), before anything is encoded:
+	 * nothing waits for a slow consumer, and no value is encoded only to be dropped (the window cannot change during a
+	 * flush: acks arrive in other turns, and this side sends one message per flush). Otherwise it is queued for this
+	 * flush's message of this origin, its value encoded once for every hold and link of the host (`part`).
+	 */
+	queueEvent(hold: number, member: number, entry: EventEntry, flush: EventFlush): void {
+		const { metrics, eventWindow } = this.link.host;
+		if (this.#eventsInFlight >= eventWindow) {
+			metrics.counter("chord.events.dropped").add(1, { reason: "window" });
+			return;
+		}
+		if (this.#events.length === 0) flush.sending(this);
+		if (entry.part === undefined) {
+			entry.part = this.link.part(jsonPart(entry.value), this.link.context);
+			metrics.counter("chord.events.encodes").add(1);
+		}
+		this.#events = appended(this.#events, { hold, member, at: entry.at, value: entry.part });
+	}
+
+	/** The event flush visited every entry: this origin's admitted entries go as one `event` message, taking a slot. */
+	sendEvents(): void {
+		const events = this.#events;
+		this.#events = NO_ITEMS;
+		// The side closed during the flush.
+		if (events.length === 0) return;
+		this.#eventsInFlight++;
+		this.#tickets.push(LOCAL);
+		this.link.host.metrics.counter("chord.events.sent").add(events.length);
+		// A list of its own (`Message` types it mutable): `appended` made it from the shared empty one, never written
+		// again once handed off here.
+		this.send({ kind: "event", events: events as WireEvent[] });
+	}
+
+	/**
+	 * A hold's object is live for the first time since it was held: its `bound` answers the `hold`, past the window, in
+	 * one message with every hold of this origin that binds for the first time in the same turn (a page's holds of
+	 * objects live already, a publication waking several): queued now, sent at the end of the turn (a microtask).
+	 */
+	answer(hold: Hold): void {
+		if (!this.#answersScheduled) {
+			this.#answersScheduled = true;
+			queueMicrotask(this.#answerTurn);
+		}
+		this.#answering.add(hold);
+	}
+
+	/**
+	 * A hold's object is live again (after a reload's restart, a failure, an admission's change), or a relay marked its
+	 * hold `rebind`: its `bound` goes now when a slot is free and nothing waits, else with the next free slot's
+	 * rebindings.
+	 */
+	rebind(hold: Hold): void {
 		if (this.#free) {
-			this.#sendOwn({ kind: "bound", holds: [hold.boundEntry(context)] });
+			this.#sendOwn({ kind: "bound", holds: [hold.boundEntry(this.link.context)] });
 		} else {
 			this.#binding.add(hold);
 		}
 	}
 
-	/** A hold stopped waiting for a slot: it was forgotten. */
+	/** A hold stopped waiting for a slot or for its turn's answers: it was forgotten. */
 	unbind(hold: Hold): void {
 		this.#waiting.delete(hold);
 		this.#binding.delete(hold);
+		this.#answering.delete(hold);
 		// Nothing waits any more: no wait to record.
 		if (this.#waiting.size === 0) this.#waitingSince = undefined;
 	}
 
 	/**
-	 * A served hold left its object's binding with `error` (a failure, a removal or a version no longer bound; slice 7b
+	 * A served hold left its object's binding with `error` (its type removed or its version no longer bound; slice 7b
 	 * §6, model §5): as `unbind`, and its calls in flight rejected with `error` (each slot freed once). A hold unbinding
-	 * with `loading` keeps them (`unbind` alone).
+	 * with `loading` keeps them (`unbind` alone); one unbinding with its object's failure, `unboundByFailure`.
 	 */
 	unbound(hold: Hold, error: ChordError): void {
 		this.unbind(hold);
+		for (const [id, call] of this.#calls) if (call.hold === hold) this.#rejectCall(id, call, error);
+	}
+
+	/**
+	 * A served hold left its object's binding with its object's failure (a live failure, a denial: `forbidden/revoked`):
+	 * as `unbound`, except that a call that committed is left to answer from the instance it runs on, as a caller on
+	 * this host's is (§6, "A call that committed answers"): one a readmission spared answers with its result, one on a
+	 * failing instance with that instance's failure. A removal and a link's end reject them all.
+	 */
+	unboundByFailure(hold: Hold, error: ChordError): void {
+		this.unbind(hold);
 		for (const [id, call] of this.#calls) {
-			if (call.hold !== hold) continue;
-			if (call.kind === "served") call.abort.abort(error);
-			this.reply(id, { kind: "error", call: id, error: wireError(error) });
+			if (call.hold !== hold || (call.kind === "served" && call.committed)) continue;
+			this.#rejectCall(id, call, error);
 		}
+	}
+
+	/** Rejects call `id` with `error`: a served one's handler aborted, its slot freed once. */
+	#rejectCall(id: number, call: RunningCall, error: ChordError): void {
+		if (call.kind === "served") call.abort.abort(error);
+		this.reply(id, { kind: "error", call: id, error: wireError(error) });
 	}
 
 	/** A hold's members changed in the current batch; its flush sends or queues it. */
 	touched(hold: Hold): void {
-		if (this.#touched.length === 0) this.link.host.batch.flushing((context) => this.#flush(context));
-		this.#touched.push(hold);
+		if (this.#touched.length === 0) this.link.host.batch.flushing(this.#flushBatch);
+		this.#touched = appended(this.#touched, hold);
 	}
 
 	/**
@@ -365,26 +715,46 @@ export class ProviderSide {
 			...(limit === Infinity ? {} : { limit }),
 		};
 		const limits = limit === link.limits.decoded ? link.limits : { part: link.limits.part, decoded: limit };
-		const hold = new Hold(id, this, this.#caller(message), limits);
+		const hold = new Hold(id, this, this.#caller(message), limits, message.follows ?? NO_FOLLOW_SET);
 		this.#entries.set(id, hold);
 		hold.start(request);
 	}
 
 	/**
 	 * Whom a hold acts for: on a parent link the hold's own principal and incarnation when it names them, everywhere
-	 * else the link's principal and the peer's incarnation (a child cannot claim to be someone else).
+	 * else the link's principal, the peer's incarnation and its admitted origin (a child cannot claim to be someone else).
+	 * The admitted origin is never sent: a hold relayed here from another host has none.
 	 */
-	#caller(message: Extract<Message, { readonly kind: "hold" }>): Caller {
+	#caller(message: Extract<Message, { readonly kind: "hold" }>): HoldCaller {
 		const { link } = this;
-		if (link.role !== "parent") return { principal: link.principal, incarnation: link.peer };
+		// One for every hold of the side (the peer's `hello` came before any hold): the link's principal is theirs.
+		if (link.role !== "parent") {
+			const { principal, admittedOrigin } = link;
+			this.#linkCaller ??= {
+				principal,
+				incarnation: link.peer,
+				...(admittedOrigin === undefined ? {} : { admittedOrigin }),
+			};
+			return this.#linkCaller;
+		}
 		// The message schema checked a principal's shape on an untrusted link; a trusted parent is believed.
-		const principal = (message.principal as Caller["principal"]) ?? link.principal;
+		const principal = (message.principal as Principal | undefined) ?? link.principal;
 		return { principal, incarnation: message.incarnation ?? link.peer };
 	}
 
+	/**
+	 * A `release`: the hold is forgotten and released. A relayed one is released upstream first: forgetting it frees its
+	 * forwarded calls' slots in the upstream window, and a call of another hold that takes one must reach the upstream
+	 * after this release, which ends the forwarded ones there (else the upstream counts one call too many).
+	 */
 	#release(id: number): void {
 		const hold = this.#entries.get(id);
 		if (hold === undefined) return;
+		if (hold.kind === "relayed") {
+			hold.release();
+			this.forget(hold);
+			return;
+		}
 		this.forget(hold);
 		hold.release();
 	}
@@ -394,7 +764,7 @@ export class ProviderSide {
 	 * arguments from a child (clients never compress) are protocol errors. On a relayed hold it is forwarded, its
 	 * arguments checked against this link's part limit first (the bytes are here). On a served hold that is not callable
 	 * (not bound yet, nor rebinding by the names its consumer still has after a `loading`) it is
-	 * refused `not_ready`; its method is an index into the bound variant (one outside it is a protocol error) and its
+	 * refused `not_ready`; its method is an index into the binding's methods (one outside them is a protocol error) and its
 	 * arguments are opened and parsed here within the hold's limits (past one the call fails `too_large/part`; a
 	 * malformed part is a protocol error), absent ones `null`. Arguments this host must inflate asynchronously are
 	 * inflated first, then the call is handled again.
@@ -403,7 +773,10 @@ export class ProviderSide {
 		if (this.#calls.has(message.call)) throw new Error(`call ${message.call}: the id is in use`);
 		const hold = this.#entries.get(message.hold);
 		if (hold === undefined) return;
-		if (this.#calls.size >= this.#limit) throw new Error(`call ${message.call}: more than ${this.#limit} calls`);
+		// No window announced (a trusted link): no count closes the link (decision "Call windows only for untrusted links").
+		if (this.#limit !== undefined && this.#calls.size >= this.#limit) {
+			throw new Error(`call ${message.call}: more than ${this.#limit} calls`);
+		}
 		const { args: part, segments } = message;
 		if (part instanceof DeflatedPart && this.link.role === "child") {
 			throw new Error(`call ${message.call}: compressed arguments from a child`);
@@ -414,10 +787,10 @@ export class ProviderSide {
 				this.#refuse(message.call, error);
 				return;
 			}
-			const relayed: RunningCall = { kind: "relayed", hold };
+			const relayed = new RelayedCall(hold, message);
 			this.#calls.set(message.call, relayed);
 			// Registered first: a hold without an upstream link answers at once.
-			relayed.span = hold.call(message);
+			hold.submit(relayed);
 			return;
 		}
 		if (!hold.callable) {
@@ -437,42 +810,33 @@ export class ProviderSide {
 			return;
 		}
 		const args = json === undefined ? null : parsePayload(json, segments);
-		const call = { kind: "served", hold, bytes: method.resultBytes, abort: new AbortController() } as const;
+		const old = message.old === true && this.link.trusted;
+		const scope = old ? asRemoteOldWork(this.link.context) : this.link.context;
+		const call = new ServedCall(hold, method.resultBytes, scope);
 		this.#calls.set(message.call, call);
 		// The caller's span over the link: its carrier with this host's adapter (absent or unknown: the adapter's root).
 		const parent = parentOf(message.trace, this.link.host.telemetry);
 		// Old work of another host's reload (`call.old`), honoured only from a trusted link (decision "Reload restarts
 		// every affected object"): it runs on open old attempts here, and counts as this host's old work while it runs.
-		if (message.old === true && this.link.trusted) {
+		if (old) {
 			const { oldWork } = this.link.host;
 			oldWork.open();
 			const close = (): void => oldWork.close();
-			this.#run(message.call, call, method.name, args, parent, asRemoteOldWork(this.link.context)).then(
-				close,
-				close,
-			);
+			this.#run(message.call, call, method.name, args, parent).then(close, close);
 			return;
 		}
-		this.#run(message.call, call, method.name, args, parent, this.link.context);
+		this.#run(message.call, call, method.name, args, parent);
 	}
 
 	/**
-	 * Runs a call under `scope` (the link's context, marked when it is another host's old work) and sends its result
-	 * (absent when `null`) or error, unless it was aborted, released or gone meanwhile. A result that cannot be encoded
-	 * is sent as its error. Returns the handler's settling.
+	 * Runs a call under its own context (its scope, the link's context marked when it is another host's old work, under
+	 * its abort) and sends its result (absent when `null`) or error, unless it was aborted, released or gone meanwhile.
+	 * A result that cannot be encoded is sent as its error. Returns the handler's settling.
 	 */
-	#run(
-		id: number,
-		call: Extract<RunningCall, { readonly kind: "served" }>,
-		method: string,
-		args: unknown,
-		parent: TelemetryContext,
-		scope: Context,
-	): Promise<unknown> {
-		const context = withAbortSignal(call.abort.signal, scope);
+	#run(id: number, call: ServedCall, method: string, args: unknown, parent: TelemetryContext): Promise<unknown> {
 		let running: Promise<unknown>;
 		try {
-			running = call.hold.call(method, args, parent, context);
+			running = call.hold.call(method, args, parent, call);
 		} catch (error) {
 			running = Promise.reject(error);
 		}
@@ -507,25 +871,75 @@ export class ProviderSide {
 			call.abort.abort(new ChordError({ code: "aborted", message: `call ${id}: aborted by its caller` }));
 			return;
 		}
+		// A call still waiting for its upstream window leaves it unsent; one forwarded is aborted upstream, then frees its
+		// slot (the upstream counts it until the abort).
+		if (call.unqueue()) return;
 		call.hold.abort(id);
-		if (call.span !== undefined) relayEnded(call.span, undefined);
+		call.end();
 	}
 
 	/**
 	 * An `ack` answers the oldest message in flight: this host's own frees a slot, a relayed one is acknowledged to its
-	 * upstream link (closed meanwhile: nothing to do). An ack crossing nothing in flight is ignored.
+	 * upstream link (closed meanwhile: nothing to do). An ack crossing nothing in flight is ignored. Before a relayed
+	 * `bound`'s ack goes upstream (the provider there stops decoding the old indexes then), the calls of the holds it
+	 * bound still waiting for the upstream window are rejected `unavailable`: they crossed the `loading` notice and carry
+	 * the old indexes; calls arriving after this ack were made with the new binding.
 	 */
 	#ack(): void {
 		const sender = this.#sent.shift();
 		if (sender === undefined) return;
-		if (sender !== "local") {
-			// A relayed message implies the relay's number.
-			sender.send({ kind: "ack", origin: this.#relay!.origin });
-			return;
+		switch (sender.kind) {
+			case "local":
+				this.#inFlight--;
+				this.#ownAcked++;
+				for (const hold of this.#fenced) if (hold.acknowledged()) this.#fenced.delete(hold);
+				this.#slotFreed();
+				return;
+			case "bound": {
+				// The holds it bound, then one pass over the calls (never one per hold): theirs still waiting for the
+				// upstream window are rejected.
+				const rebound = new Set<RelayedHold>();
+				for (const id of sender.holds) {
+					const hold = this.#relayedHold(id, sender.from);
+					if (hold !== undefined) rebound.add(hold);
+				}
+				if (rebound.size > 0) this.#rejectQueued(rebound, REBOUND);
+				break;
+			}
+			case "state":
+				break;
 		}
-		this.#inFlight--;
-		this.#ownAcked++;
-		this.#slotFreed();
+		// A relayed message implies the relay's number.
+		sender.from.send({ kind: "ack", origin: this.#relay!.origin });
+	}
+
+	/**
+	 * An event `ack`: its consumer consumed `count` more `event` messages of this origin, the first tickets: this host's
+	 * own free slots of its event window, a relayed one is returned to its upstream link (summed per link into one ack;
+	 * a link closed meanwhile takes nothing). Separate from the state window and its fence.
+	 */
+	#eventAck(count: number): void {
+		let returned: Map<HostLink, number> | undefined;
+		for (let consumed = 0; consumed < count; consumed++) {
+			const ticket = this.#tickets.shift();
+			if (ticket === undefined) break;
+			if (ticket.kind === "local") {
+				this.#eventsInFlight--;
+				continue;
+			}
+			returned ??= new Map();
+			returned.set(ticket.from, (returned.get(ticket.from) ?? 0) + 1);
+		}
+		// A relayed ticket implies the relay's number.
+		for (const [link, events] of returned ?? []) link.send({ kind: "ack", origin: this.#relay!.origin, events });
+	}
+
+	/**
+	 * `hold` has a binding fence its consumer has not acknowledged (a rebinding's `bound` is about to go out): the
+	 * `ack`s of this host's own messages tell it until none is left.
+	 */
+	fenced(hold: Hold): void {
+		this.#fenced.add(hold);
 	}
 
 	/** The number the next of this host's own `bound` and `state` messages gets (counted from 1). */
@@ -549,11 +963,11 @@ export class ProviderSide {
 		const holds = this.#touched;
 		// The side closed during the batch: nothing is sent.
 		if (holds.length === 0) return;
-		this.#touched = [];
+		this.#touched = NO_ITEMS;
 		// A hold touched in this batch may have left its binding since (a reload unbound it).
 		if (this.#free) {
-			const entries: StateEntry[] = [];
-			for (const hold of holds) if (hold.bound) entries.push(hold.entry(context));
+			let entries: readonly StateEntry[] = NO_ITEMS;
+			for (const hold of holds) if (hold.bound) entries = appended(entries, hold.entry(context));
 			if (entries.length > 0) this.#sendOwn({ kind: "state", holds: entries });
 			return;
 		}
@@ -572,9 +986,9 @@ export class ProviderSide {
 	}
 
 	/**
-	 * A slot may be free: while there is room, the waiting state goes out as one message and the waiting bindings as
-	 * one `bound`, taking turns when both wait (state first), so neither a hold that keeps changing nor a stream of new
-	 * holds starves the other.
+	 * A slot may be free: while there is room, the waiting state goes out as one message and the waiting rebindings as
+	 * one `bound`, taking turns when both wait (state first), so neither a hold that keeps changing nor a stream of
+	 * rebindings starves the other.
 	 */
 	#slotFreed(): void {
 		const context = this.link.context;
@@ -594,15 +1008,21 @@ export class ProviderSide {
 	}
 
 	/**
-	 * The waiting state as one `state` message, taking a slot: a freed one, or one past the window before an answer.
-	 * Waiting bindings take the next slot.
+	 * The waiting state as one `state` message, taking a slot: a freed one, or one past the window before an answer (a
+	 * call's, or a turn's first bindings); none when nothing is left of it. Waiting rebindings take the next slot.
 	 */
 	#sendWaiting(context: Context): void {
 		const holds = [...this.#waiting];
 		this.#waiting.clear();
 		this.#waited();
 		this.#bindingTurn = this.#binding.size > 0;
-		this.#sendOwn({ kind: "state", holds: holds.map((hold) => hold.pendingEntry(context)) });
+		const entries: StateEntry[] = [];
+		for (const hold of holds) {
+			const entry = hold.pendingEntry(context);
+			// Nothing left for it (ERNDL-1242: an unfollow dropped the only ops it waited with): no entry, no slot.
+			if (entry.members.length > 0 || entry.failed.length > 0 || entry.retired.length > 0) entries.push(entry);
+		}
+		if (entries.length > 0) this.#sendOwn({ kind: "state", holds: entries });
 	}
 
 	/**
@@ -627,11 +1047,30 @@ export class ProviderSide {
 		this.#waitingSince = undefined;
 	}
 
-	/** Sends one of this host's own `bound` or `state` messages, taking a slot. */
+	/**
+	 * The turn's first bindings as one `bound`, past the window (answers: each hold's first), after the waiting state,
+	 * its snapshots taken in one synchronous step; none when every hold left meanwhile (released, unbound) or the side
+	 * closed.
+	 */
+	#sendAnswers(): void {
+		this.#answersScheduled = false;
+		const holds = this.#answering;
+		if (holds.size === 0) return;
+		const context = this.link.context;
+		// Every change committed before the snapshots reaches the consumer first, as before a call's answer: else a hold
+		// bound now would show a commit whose ops for another hold still wait (one commit torn across holds).
+		if (this.#waiting.size > 0) this.#sendWaiting(context);
+		const entries: BoundEntry[] = [];
+		for (const hold of holds) entries.push(hold.boundEntry(context));
+		holds.clear();
+		this.#sendOwn({ kind: "bound", holds: entries });
+	}
+
+	/** Sends one of this host's own `bound` or `state` messages, taking a slot (past the window for an answer). */
 	#sendOwn(message: Extract<OriginMessage, { readonly kind: "bound" | "state" }>): void {
 		this.#inFlight++;
 		this.#ownSent++;
-		this.#sent.push("local");
+		this.#sent.push(LOCAL);
 		if (message.kind === "state") this.link.host.metrics.counter("chord.link.state_messages").add(1);
 		this.send(message);
 	}

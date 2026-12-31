@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import { SessionFailed } from "../errors.ts";
-import type { ConversationId, Cursor, EntryQuery, Page } from "../types.ts";
+import type { ConversationId, Cursor, EntryId, EntryQuery, Page } from "../types.ts";
 
 /** Pending waits by key. Each settles once: through `resolve`, `rejectAll`, or cancellation of its context. */
 export class Waiters<K, T> {
@@ -8,8 +8,14 @@ export class Waiters<K, T> {
 
 	add(key: K, context: Context): Promise<T> {
 		const signal = context.abortSignal;
-		if (signal?.aborted) return Promise.reject(signal.reason);
 		const waiter = Promise.withResolvers<T>();
+		// Callers may hand the promise out only after later awaits (a job's result on the line): handled now, so a
+		// rejection before then is not reported unhandled. The caller still gets it.
+		waiter.promise.catch(() => {});
+		if (signal?.aborted) {
+			waiter.reject(signal.reason);
+			return waiter.promise;
+		}
 		const set = this.#sets.get(key) ?? new Set();
 		this.#sets.set(key, set.add(waiter));
 		if (signal !== undefined) {
@@ -76,4 +82,16 @@ export function conversationEntries(
 		...(query.maxEntryId === undefined ? {} : { maxEntryId: query.maxEntryId }),
 		...(query.order === undefined ? {} : { order: query.order }),
 	};
+}
+
+/**
+ * The arguments of an `entry()` read with its two overloads, `(id, context)` and `(token, id, context)`
+ * (`HookApi.entry()`, `RunEndApi.entry()`): the token when given, the ID, the context.
+ */
+export function entryArgs(
+	args: readonly unknown[],
+): readonly [{ readonly kind: string } | undefined, EntryId, Context] {
+	return args.length === 2
+		? [undefined, args[0] as EntryId, args[1] as Context]
+		: [args[0] as { readonly kind: string }, args[1] as EntryId, args[2] as Context];
 }

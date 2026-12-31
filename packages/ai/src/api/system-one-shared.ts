@@ -9,6 +9,11 @@ import type {
 	SystemOneCompat,
 } from "../types.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
+import {
+	applyOpenRouterReportedCost,
+	isOpenRouterModel,
+	type OpenRouterUsageAccounting,
+} from "../utils/openrouter-cost.ts";
 import { isRecord, parseClassifierUsage, postClassifierRequest, requiredNumber } from "./classifier-shared.ts";
 
 /** A System One image asset: base64 file bytes, referenced by its name from the state. */
@@ -40,7 +45,7 @@ export interface SystemOneWireRequest {
  * - `assets`: TypeSafe's `assets` map, `{ "<image-1>": { type: "image", format, data_base64 } }`,
  *   with the names placed before the state: `state: ["<image-1>", state]`. PNG and JPEG only.
  * - `images`: Clef's `images` list of data URLs, which the model reads before the state.
- *   PNG, JPEG, and WebP, at most four.
+ *   PNG, JPEG, and WebP. The image count limit differs per model (`inputLimits.images.maxPerRequest`).
  * - `state-image-urls`: OpenRouter's form, data URL parts placed before the state:
  *   `state: [{ type: "image_url", image_url: { url } }, state]`. OpenRouter accepts this for every
  *   model, and drops `assets` silently.
@@ -65,7 +70,7 @@ export interface SystemOneTransport {
 	url(model: ClassifierModel<ClassifierApi>): URL;
 	/** Wraps the System One request in the service's request envelope. */
 	payload(model: ClassifierModel<ClassifierApi>, request: SystemOneWireRequest): unknown;
-	/** Extracts the System One output (`{ answers, usage }`) from the service's response envelope. */
+	/** Extracts the System One output (`{ answers, usage }`, and `id` when reported) from the service's response envelope. */
 	output(body: unknown): Record<string, unknown>;
 }
 
@@ -124,8 +129,6 @@ function parseAnswers(label: string, value: unknown, context: ClassifierContext)
 
 const ASSET_FORMATS: Record<string, SystemOneImageAsset["format"]> = { "image/png": "png", "image/jpeg": "jpeg" };
 const DATA_URL_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
-/** Clef accepts at most this many images per request. */
-const MAX_DATA_URL_IMAGES = 4;
 
 /** Adds the context images to `request` in the service's form. */
 function addImages(
@@ -135,12 +138,12 @@ function addImages(
 	images: ImageContent[],
 	request: SystemOneWireRequest,
 ): void {
+	// Checked before sending: an image count the service rejects would still upload every image.
+	const maxImages = model.inputLimits?.images?.maxPerRequest;
+	if (maxImages !== undefined && images.length > maxImages) {
+		throw new Error(`${label} accepts at most ${maxImages} images for ${model.id}, got ${images.length}`);
+	}
 	if (input === "images") {
-		if (images.length > MAX_DATA_URL_IMAGES) {
-			throw new Error(
-				`${label} accepts at most ${MAX_DATA_URL_IMAGES} images for ${model.id}, got ${images.length}`,
-			);
-		}
 		request.images = images.map((image) => {
 			if (!DATA_URL_TYPES.has(image.mimeType)) {
 				throw new Error(`${label} accepts PNG, JPEG, and WebP images for ${model.id}, got ${image.mimeType}`);
@@ -224,9 +227,15 @@ export async function classifySystemOne(
 			requestOptions,
 		);
 		const result = transport.output(body);
+		if (typeof result.id === "string" && result.id) output.responseId = result.id;
 		// Set before parsing answers: a request with malformed answers was still billed.
 		const usage = parseClassifierUsage(result.usage, model);
-		if (usage) output.usage = usage;
+		if (usage) {
+			if (isOpenRouterModel(model)) {
+				applyOpenRouterReportedCost(usage, result.usage as OpenRouterUsageAccounting);
+			}
+			output.usage = usage;
+		}
 		output.answers = parseAnswers(transport.label, result.answers, context);
 		return output;
 	} catch (error) {

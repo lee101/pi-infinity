@@ -2,6 +2,134 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a cancelled `write` or `edit` leaving its file empty or cut short: `NodeExecutionEnv.writeFile` finishes a write it has started, and an abort before that leaves the file as it was ([#13228](https://github.com/earendil-works/pi/issues/13228))
+
+## [1.12.0] - 2026-12-25
+
+### Added
+
+- `ExecutionError.exited` (`{ exitCode, afterMs }`): on a timeout, set when the command's own process had exited before the deadline, so the call was only waiting for output from processes it left running. `NodeExecutionEnv` sets it ([#11613](https://github.com/earendil-works/pi/issues/11613))
+- `ToolExecutionApi.caller` (`"model"` or `"tools"`): who made the call, so a tool can do costly work for `structuredOutput` only when a program reads it
+
+### Changed
+
+- The `structuredOutput` of `bash` and `powershell`, which code mode scripts and other calling tools get, holds up to 1 MiB of output (or the tool's `maxBytes`, when higher) instead of the model's last 2,000 lines or 50 KB, as in the coding agent; longer output keeps its start and end around an omission marker. A script that read a file through `base64` got only its end. `truncated` now says whether this value omits output. What the model sees and the progress commits keep their limits. A wrapper that transforms `api.output` must set `api.outputWindow` to `undefined`, as before for skipped text: else programs now get the full output's file, which holds the text before the transform
+
+### Fixed
+
+- Fixed the `bash` and `powershell` tools reporting only "Command timed out after N seconds" for a command whose shell had exited before the timeout, while a background process it started kept writing to its output: the message now adds the shell's exit code and run time, as the coding agent's `bash` tool does, so a command that finished and failed is not taken for a slow one ([#11613](https://github.com/earendil-works/pi/issues/11613))
+- Compaction summary requests set no `maxTokens`: they were capped at `0.8 * reserveTokens` (13,107 tokens by default), thinking included, so at `high` or `max` thinking the summary stopped at the limit, compaction failed with "Summarization hit the token limit; the summary is incomplete", and every later message of the conversation failed the same way. The provider now sizes the output from the model's limit and the request's context, as for a turn, and as the coding agent does since [#11036](https://github.com/earendil-works/pi/pull/11036); `reserveTokens` only decides when compaction starts. `SummaryRequest` has no `maxTokens` field ([#13546](https://github.com/earendil-works/pi/issues/13546))
+
+## [1.11.0] - 2026-12-21
+
+### Breaking Changes
+
+- `Conversation.abort()` and `ConversationHandle.abort()` resolve with `ConversationAbortResult`, `{ withdrawn }` (they resolved with nothing): the queued inputs the abort withdrew (`WithdrawnInput`, each its `pi.inbox` item with its conversation), decided in the commit that marks the run, so a host hands them back to their senders without missing one that arrived while it prepared the abort (inputs kept with `onAbort: "keep"` are not among them). A type that declares a conversation's `abort` structurally as `Promise<void>` no longer matches. Only the abort copies the withdrawn items out of its commit; a failed run's withdrawal and an abort cascade copy nothing.
+
+### Added
+
+- `ToolRegistration.subject(args, outcome?)`: for a nested call that completed without error, `subject()` also gets its `ToolOutcome` (`{ structuredOutput, details }`), so a call's subject can name what it made (a terminal it opened), which no argument names; any other ending gets none
+- `ToolRegistration.subject(args)`: a tool says what a call of it acts on, for a caller that lists its nested calls: a small object from the call's recorded final arguments, kept whole where the arguments are cut for display. A nested call that reached intent carries it as `NestedToolExecutionResult.subject`, whatever its ending; code mode keeps it in each row of `details.calls` (`CodemodeNestedCall.subject`). `write` and `edit` declare `{ path }`, so a script's writes keep their files after the run. `subject()` is pure and called once per settling attempt; only the committed result keeps a value. At most 1,024 characters of compact JSON: a longer subject, one that is not strict JSON, or a throw is dropped whole with a `subject_dropped` warning in the nested result and a report through `onReport`. Results stored before have none
+- Code mode parks while its script waits on nothing but parked nested calls (a call a gate holds for a person's answer, a call that sleeps on a signal; by the call's `pi.live` slot, `sleeping` or `waiting`): the VM stops, no outcome is written, and the call waits on those calls' tasks (policy `any`), so `wake()` is inactive and the process may exit. A wake replays the script from its journal and reattaches its calls by key; calls that ended while no VM ran are delivered first, in the order they ended (`endedAt`, then call ID). A script with `timeout_ms` parks beside a `pi.codemode.deadline` task, installed by `createCodemodeExtension()`, which ends it at its original deadline and is disarmed when the call decides its outcome; with only the code mode tool installed, a timed script does not park ([#12026](https://github.com/earendil-works/pi/issues/12026))
+- `recordUsage(tx, conversationId, bucket, key, usage)` is exported: a host adds spend that is no entry of its own (a prompt cache refresh) to a conversation's `pi.usage` as Durable records a response's
+- `onRunEnd(end, api, context)`, an observe-only generation hook: called once for every run's end, however it ended (`RunEnd`: `answered` with `answer` or `terminate`, and `cut` when the tasks it waited for after answering were stopped; or `unanswered` with `pi.live.runFailure`'s reason and detail), with the run's `first` and `last` entries and the generation that ended it. The process that published the ending commit calls it one microtask after that publication, before the commit's waits resolve and before any later run asks a hook; never awaited, a throw reported, nothing stored, so a crash right after the end loses the call (spec §8.8). A run held for its `afterRun` tasks keeps how it answered in `pi.live.run.afterRun.summary`
+- `HookApi.agent(context)`: a hook reads the conversation's agent as the asking task's phase resolved it (its offered `tools`, its `callable` tools, its extensions)
+
+### Changed
+
+- The `powershell` tool runs commands with `POWERSHELL_TELEMETRY_OPTOUT=1` unless `prepare` set it: PowerShell 7 (`pwsh`) skips its startup telemetry, which saves ~25 ms of the ~330 ms each `pwsh` command takes to start
+- A code mode script whose deadline passed while it did not run ends with "Script timed out: its deadline passed while it was not running." (was "... while it was interrupted."), followed by the calls it made, as a failed script lists them, and its `details` list them too (they were empty)
+- The `codemode` extension says how to reach a tool only scripts may call when the model calls it directly: such a call failed with the bare "Tool X is not available", and models make it, since the `codemode` section names those tools. Its `tool_unavailable` diagnostic now reads "Tool X is not available as a direct tool call: call it from a codemode script, as `await tools.X(args)`" while the model is offered code mode and not the tool
+- The `read` tool names the file in an image result's diagnostic (`Read image file shots/a.png [image/png].` instead of `Read image file [image/png].`), so after several image reads the model can tell which image came from which file
+
+### Fixed
+
+- Fixed `ConversationTranscript` handing out new objects for items that did not change, so a UI keying a gap's state by its item lost it. A gap a window reached into across a hole in the entry IDs (its `before` inside the gap) was rebuilt at every later merge, docs-only values included. A range starting below the oldest held ID across a hole, and an empty window whose `before` moved on a transcript without entries, rebuilt the same items
+- Fixed `ConversationTranscript` gaps: an empty window at or before `newest` (an older value) no longer moves the transcript's start or opens gaps, so it can no longer drop the `earlier` marker, duplicate a gap, or put an earlier page after a gap. One run of missing entries is one gap: a gap ending at `newest` widens instead of a second one opening beside it. A gap no longer keeps IDs a window's `before` showed to hold none. A stale gap descriptor loads only a gap overlapping what it stood for, never a neighbour. Concurrent `fillGap()` calls resolving to the same start (`after`) share one load, even if a window changed the gap's upper bound while it was under way (the rest of a widened gap loads next); a gap whose start moved loads on its own. Learning that a gap misses fewer IDs (a window's `before` inside it) keeps its item, the items and the view
+- Fixed the `read`, `edit` and `write` tools dropping a leading `@` from paths, so `@types/global.d.ts` resolved to `types/global.d.ts` ([#12758](https://github.com/earendil-works/pi/issues/12758))
+- Fixed the `read`, `edit` and `write` tools turning Unicode spaces in a path into plain ones, so a file whose name holds one could not be read or written: `会議　メモ.md` (U+3000) became `会議 メモ.md`. Paths are taken as written; `write` never rewrites the name, and `read` and `edit` try the path as written first, then its macOS variants (U+202F before AM/PM, NFD, a curly apostrophe), then the path with plain spaces and its variants, varying only the spelling given (a `file://` URL's decoded path), never the working folder. An entry named as written (also a folder or a dangling link) always wins; on a match by another spelling the messages and `edit`'s patch name it. `edit` now also finds those variants
+
+## [1.10.0] - 2026-12-11
+
+### Added
+
+- Pending namespaces: `ToolNamespace.pending` marks a namespace whose tools may still arrive (an MCP server connecting), and `Extension.namespaces` declares namespaces besides an extension's own and its tools'. Code mode lists a pending namespace without tools as connecting and lets a script call `<namespace>__<tool>` before it is registered, through `executeTool()`'s new `namespace` option (`NestedCallOptions`): the name resolves among the namespace's tools, also spelled otherwise, and the call runs, and hooks see it, under the tool's name; while the namespace is pending the call waits for the tool, a minute at most, then fails `tool_unavailable` saying whether the namespace is still connecting or has no such tool. `pi.tool` is version 5. `NestedToolExecutionResult.structured` says whether a nested result's `structuredOutput` is the tool's value
+
+## [1.9.1] - 2026-12-10
+
+### Added
+
+- Optional `FileSystem.openFileSearch` (`FileSearch`, `FileSearchOptions`, `FileSearchResult`): a fuzzy search below a directory whose walk runs in the background while queries rank what it found so far, for completion
+- A tool may declare its own code-mode namespace (`ToolRegistration.namespace`), over its extension's: one extension can group its tools in several namespaces, such as one per MCP server
+
+### Changed
+
+- An untagged prompt section's (`tag: false`) key may be any non-empty text, such as a file's path; only a tagged section's key, which becomes its tag, must match `^[a-z][a-z0-9_-]*$`. An empty key is refused
+
+## [1.9.0] - 2026-12-09
+
+### Added
+
+- Code mode scripts can call `api(...)`: a namespace's signatures (an index of its tools when large), tools by name in any spelling (`github`, `mcp__github__get_me`, `github.get_me`), or a search (`{ query, namespace? }`), as compact TypeScript. Discovery globals are answered by pi-codemode's `discover()`, and the copy of the coding agent's ranker is gone
+- `discoveryCatalog(agent)` from `@earendil-works/pi-durable/codemode`: what `api()` answers from for an agent, so a subagent tool can start a child with the APIs its task needs (`discover(discoveryCatalog(parent), "api", namespaces)`, example 21)
+
+### Changed
+
+- `pi.` names are reserved for pi core (the Harness's built-ins and the pi app built on Durable) by convention only: an input entry's kind may start with `pi.`, and a hook is refused only the built-in tasks (`pi.generation`, `pi.tool`, `pi.compaction`) instead of every `pi.` task name
+- `docs["pi.live"].generation.retry` and a compaction status's `retry` carry `from`, when the backoff was scheduled, beside `at`, when it is due, so a client that joins during a backoff can show how much of it has passed ([ERNDL-1581](https://linear.app/earendil/issue/ERNDL-1581)). `pi.live` is version 4: a backoff stored by an earlier version gets `from` set to its `at`
+- The `codemode` section starts with what the tools the model is offered resolve to in scripts when that is not their text (`` `tools.bash()` to `{ output, exitCode, ... }` ``), which their declarations do not say; without it, models guessed the shape and spent a script finding out
+- Code mode scripts that write a tool's name in another case or punctuation (`tools.Bash`) call the one tool it names
+- The `codemode` section lists each namespace in one line and names the other tools scripts can call, leaving out the tools the model is offered; `inlineBudget` defaults to 0, so tool declarations come from `api()` instead of the prompt. The `codemode` tool's description is about a third as long and tells the model to look up APIs with `api()` before first use. Description and section are pi-codemode's, shared with the coding agent
+- Only the prompt sections and tools that changed are sent, in one `pi.system` entry, as the coding agent does (tools through pi-ai's `getToolStateChanges()`): a changed section keeps its place, while new sections, sections back after a removal and new or changed tools come after the others. Before, when the result would differ from the extensions' order (a section new before a shown one, a tool installed live and then a restart), preparation removed every section or tool and sent the whole prompt or tool set again (thousands of tokens kept in context, and a full prompt cache miss on providers without mid-conversation system messages). The same sections and tools in another order now send nothing. Between compactions the model may see them in the order they appeared; a compaction's baseline lists them in the extensions' order again ([ERNDL-1609](https://linear.app/earendil/issue/ERNDL-1609))
+
+### Fixed
+
+- Fixed `searchTools(query, { namespace })` in code mode scripts ranking by the namespace's own description and instructions, which every tool in it shares, so a word of the namespace matched all its tools
+
+## [1.8.0] - 2026-12-03
+
+### Breaking Changes
+
+- `FileSystem` has a required `flushDir(path, context)`: it flushes one directory's list of names to disk, so a file created or renamed in it (the rename of a temporary file into place, a new sidecar) survives a power loss or an OS crash; `flushFile` flushes a file's content only. Migration: implement `flushDir` on every `FileSystem`. On POSIX, open the directory read-only with `O_DIRECTORY` and fsync it; on Windows, open it with write access and flush it (CI showed this succeeds; whether a rename then survives a power loss cannot be tested there). Fail a path that is no directory with `not_directory`. A `JsonlStorage` with `fsync: true` over a pi-env `RemoteExecutionEnv` needs a daemon with `flushDir`: with an older one its open fails with `not_supported` ([#12683](https://github.com/earendil-works/pi/issues/12683)).
+- Indexed strings (task kinds, submission request IDs, document kinds and keys) are stored as plain text instead of JSON string literals, so hand-written queries say `kind = 'pi.tool'`. `SqliteStorage` migrates existing rows with schema version 3. `StoreStorage` migrates its `tasks` and `submissions` tables to version 2, and at every open rewrites the document addresses older versions encoded in `chord_documents`, without a commit, so every copy (an import, a restored backup, a synced copy) rewrites its own. A migration refuses a stored value with a lone surrogate or NUL instead of changing it. Where they come in: `defineTask`, `defineDoc` and `defineDocFamily` refuse a kind with a lone surrogate or NUL; a document key's lone surrogates become U+FFFD, as in Chord's store, and an empty key or one with NUL is refused; a request ID that is empty or has a lone surrogate or NUL is refused by `Tx.createSubmission()` and `Tx.submissionByRequest()`. The Session's direct reads (`findDocument`, `scanDocuments`, `scanTasks`, `submissionByRequest`) refuse such values with a `StorageRequestError`, which fails only that read.
+
+### Added
+
+- A second image processor beside Photon, on `@earendil-works/pi-images` (a small WebAssembly library): `createPiImages(module)` from `@earendil-works/pi-durable/images/pi-images`, `createNodePiImages({ worker, idleMs, onDropped })` from `/images/pi-images/node`, `createCloudflarePiImages()` from `/images/pi-images/cloudflare`. It streams PNG rows and decodes JPEG at a reduced size into an area filter, so a 12-megapixel JPEG fits into 2000x2000 in about 0.2 s with an 18 MiB peak (Photon: 1.4 s, 229 MiB). Its memory goes with its instance, which is kept for a burst of images and dropped `idleMs` after the last (in a worker thread, when the thread exits); `onDropped` (on the calling thread) is called once per dropped instance, so a host can collect its memory at once instead of at the engine's next garbage collection, which an idle process may not run for a while. Both processors share one policy (`src/images/encode.ts`) and one Node thread host; Photon's entries are unchanged, and its behaviour changes only as the Fixed entries below say ([ERNDL-1340](https://linear.app/earendil/issue/ERNDL-1340)).
+
+### Fixed
+
+- The Photon image processor returned an image unchanged under its declared type even when its bytes were another format: a BMP declared as `image/webp` went to the model as WebP. An image goes back unchanged only when its bytes are the declared inline type; otherwise it is re-encoded, with `convertedFrom` naming the declared type. An animated PNG declared `image/png`, which went back unchanged before, now reaches the model as a static PNG of its first frame, without a note: its bytes are no type providers take inline. A JPEG-LS file declared `image/jpeg` is never returned as it is either; neither decoder reads it, so it is left out, as it was ([ERNDL-1340](https://linear.app/earendil/issue/ERNDL-1340)).
+- `createNodePhotonImages()` detached a caller's `Buffer` (a view of a pooled `ArrayBuffer`) when it handed the image to its worker thread; the thread now gets a copy of its own. An idle worker's exit no longer forgets the worker that replaced it, a new worker whose first image cannot be sent still exits after its idle time, and images waiting for a worker that cannot start share one processor on the calling thread ([ERNDL-1340](https://linear.app/earendil/issue/ERNDL-1340)).
+- `JsonlStorage` with `fsync: true` puts the names of its files on disk before a marker confirms them. A power loss could keep a marker and lose the name of a new sidecar, and the next open failed as corrupt. A commit that creates a sidecar flushes the directory before its marker. So does the first commit that appends to a sidecar after a reclamation renamed or removed it. A writable open creates `main.jsonl` if missing, flushes the directory once, and flushes the parent of each directory it made ([#12683](https://github.com/earendil-works/pi/issues/12683)).
+- `SqliteStorage`'s scans (conversations, entries, tasks, submissions, documents) bind their limit as Chord's `BOUND_LIMIT`, so SQLite no longer compiles them at every call ([ERNDL-1297](https://linear.app/earendil/issue/ERNDL-1297)).
+- Fixed `Harness.observeConversation()` and `Harness.observeTaskGraph()` keeping each observer's first revision for the observer's life: `observe()` held it in a local, and the closures made there (the guard's error report, and the release's scope chain) kept that scope. The first revision is handed back by the attachment, and the release no longer keeps the attachment's context. A reader that reused a conversation mount while its window was read no longer puts the mount back stale after its last observer let it go ([ERNDL-1289 Each re-admission of a hold retains ~3.7 KiB per holder (leak on regrant and rename)](https://linear.app/earendil/issue/ERNDL-1289))
+- Fixed `codemode` silently returning results based on truncated text from schema-less tools. The model now sees a warning without changing the script's return value ([#12594](https://github.com/earendil-works/pi/issues/12594))
+- Fixed `NodeExecutionEnv` shell commands running only partly, with exit code 0, under Git Bash on Windows when longer than about 8 KB or made of newline-separated words without spaces; commands now reach bash in an environment variable ([#12340](https://github.com/earendil-works/pi/issues/12340))
+
+## [1.7.0] - 2026-11-27
+
+## [1.6.1] - 2026-11-25
+
+### Breaking Changes
+
+- Tool parks are tagged: `{ kind: "sleep", checkpoint?, until?, signals? }` and `{ kind: "wait", checkpoint?, on, policy }`, flat, in place of `{ sleep: { ... } }` and `{ wait: { ... } }`; a result has no `kind`. An object with another `kind` is an invalid park. Migration: return `{ kind: "sleep", ...sleep }` or `{ kind: "wait", ...wait }`, and tell a park from a result by `returned.kind`.
+- `Wrap` is tagged: `{ kind: "tool", tool, wrap }` or `{ kind: "section", section, wrap }`. Migration: build wraps with `wrapTool()` and `wrapSection()`, or add the `kind`; read the target after checking `wrap.kind`.
+- `onYield` hook results are tagged: `{ kind: "continue", continue }` or `{ kind: "tasks", tasks }`. Migration: add the `kind`. A task's `YieldDecision` (`{ continue? }`) is unchanged.
+- `beforeCompact` hook results are tagged: `{ kind: "decline" }` or `{ kind: "summary", summary }`, in place of `{ decline: true }` and `{ summary }`. Migration: return the tagged forms.
+- `Conversation.submit(tx, draft)` and `ConversationHandle.submit(tx, draft)` are `admit(tx, draft)`; `submit(draft, context)` is unchanged. Migration: rename the transaction form's calls to `admit`.
+- `SignalState` is tagged: `{ kind: "value", value }` or `{ kind: "expired" }`, in place of `{ value }` and `{ expired: true }`. Migration: test `state?.kind === "value"` or `state.kind === "expired"` instead of `"value" in state`. Stored signal memos keep their shape.
+- `CommitResult` (`Storage.commit()`) is tagged: `{ kind: "stored", stored }` or `{ kind: "refused", stored, refused }`. Migration: a custom Storage returns the tagged forms; a caller reads `refused` after checking `result.kind === "refused"`.
+
+### Fixed
+
+- Fixed `NodeExecutionEnv` on Windows not finding Git for Windows installed outside Program Files and running commands through the WSL launcher `System32\bash.exe` instead. It now asks the `git.exe` on `PATH` for its installation (`git var GIT_SHELL_PATH`, Git 2.47+) and uses its Git Bash before other `bash.exe` on `PATH` ([#12408](https://github.com/earendil-works/pi/issues/12408))
+- Fixed the Node environment's text line reader rescanning an incomplete line after every read, which made long lines take time quadratic in their length ([#12224](https://github.com/earendil-works/pi/issues/12224))
+
+## [1.6.0] - 2026-11-20
+
 ### Breaking Changes
 
 - `RunEndTask` and `runEndTask` are renamed `HookTask` and `hookTask`, as `afterTools` and `onYield` hooks now ask for tasks too. Migration: rename the import in `afterRun` hooks.
@@ -9,6 +137,7 @@
 - `until` is optional on sleeping task states (`TaskState`, `TaskInspection`, `TaskGraphState`): a sleep may wait for signals only. Code that reads `until` of a sleeping task handles its absence.
 - `durationMs` of a tool result (`ToolResultMessage.durationMs`, `NestedToolExecutionResult.durationMs`, nested slot summaries) is the span from the tool task's first run (`startedAt`) to its result on the Harness clock, hooks, parks, crash downtime, and reruns included, and results that never executed have one too. It was the time of the last `execute()` attempt. A record written before `startedAt` existed keeps the old measure.
 - `pi.tool` is version 4 and `pi.generation` version 3; a database written by this version is not meant to be opened by an older Harness, which would block these tasks (`task_too_old`) and treat a sleep without `until` as due.
+- Code-mode namespaces come from extensions, not name prefixes: `Extension.namespace` (`ToolNamespace`: `{ name, description, instructions? }`) groups the tools the extension brings (a tool several extensions name belongs to the first). `CodemodeNamespace`, its `prefix`, `namespaceOf` and `CodemodeToolOptions.namespaces` are removed, with no fallback. The `codemode` section lists every namespace of a selected extension, also one without tools yet (an MCP server waiting for sign-in), as `## <name>` and its one-line `description`, without tool counts, so the prompt stays the same when the extension's deferred tools appear; `instructions` are returned only by `describeNamespace()`, and `searchTools()` searches both. `namespacesOf(extensions)` (`@earendil-works/pi-durable/codemode`) maps tool names to their namespaces. Migration: move `namespaces: [{ name, description, prefix }]` into the extensions that bring those tools, as `namespace: { name, description, instructions? }`.
 
 ### Added
 
@@ -20,6 +149,15 @@
 - Gates: a `beforeTool` hook may return `{ sleep: { until?, signals? } }` to park a call before it runs; every wake, every registry publication, and every open run the whole `call` phase again, so the gates installed then decide. `HookApi.now()` reads the Harness clock.
 - Hooks that start tasks: `afterTools` and `onYield` hooks may return `{ tasks }`, run as the generation's children. An `afterTools` task ends the run with `{ terminate: true }` (`AfterToolsDecision`) or answers it with a steer; `onYield` tasks decide whether an answer stands while the run's inputs stay open (`pi.live.run.yield`): once all are terminal, the first in creation order that completed with a valid `{ continue }` (`YieldDecision`) continues the run, unless a user message or a reset was queued meanwhile.
 - Examples 38-46: signals, asking a person, a tool that waits for a webhook, a tool that polls, parallel nested calls, a subagent that waits, an approval gate, a review on yield, and an `afterTools` task that ends the run.
+- `@earendil-works/pi-durable/images/fit` fits the images entering a conversation to its model's limits with any `ImageProcessor`, before they are stored, as the coding agent does: `createFitImagesExtension(processor)` is an `afterTool` hook for the results of every tool the model calls (MCP tools, code mode's `image()`), and `fitImage(bytes, mimeType, limits, processor)` and `fitImages(content, limits, processor)` fit a host's input before it is submitted. An image that cannot be prepared is left out with a note. `imageLimits(model)` (`/tools`) resolves a model's limits as `read` does. Example 47 shows both.
+- `onAbort: "keep"` on an input submission keeps it queued through `Conversation.abort()` and abort cascades, as a failed run keeps its queue under `afterFailedRun: "keep"`: the next input places it and that run answers it. For input its sender cannot take back, such as another agent's message; `Submission.abort()` still withdraws it. The default, `"withdraw"`, settles it `unanswered` with reason `aborted` as before.
+
+### Fixed
+
+- `read` no longer adds a diagnostic saying the current model does not support images, which stayed in the tool result after switching to a vision model; the image is still replaced with a placeholder per request for models without image input, and `details.imageUnsupportedByModel` names such a model for UIs ([#12131](https://github.com/earendil-works/pi/issues/12131))
+- `NodeExecutionEnv.listDir()` leaves out an entry removed between enumeration and `lstat` instead of failing, so a read-only JSONL open beside a live writer no longer rejects with `JSONL directory listing failed: ENOENT` when the writer renames a `.reclaim` file over a sidecar during the listing. Names that are not valid UTF-8, which `lstat` also reports as missing, are now left out the same way instead of failing the listing, as the directory readers already did ([#11994](https://github.com/earendil-works/pi/issues/11994))
+- Fixed `Submission.wait()` and `waitForTask()` leaving an unhandled promise rejection when the wait was cancelled or the Harness closed after the wait was checked but before its result reached the caller, as when a host shuts down while earlier commits are still being published. The caller still gets the rejection ([#11963](https://github.com/earendil-works/pi/issues/11963), [#11820](https://github.com/earendil-works/pi/issues/11820))
+- Fixed task changes deep in a long ownership chain costing time proportional to the chain's depth: finding the conversations whose idleness a change can affect walked every owner task up to the conversation, so creating or ending a chain of n tasks cost O(n²). A child task lives in its owner's conversation, so the walk now starts there
 
 ## [1.5.2] - 2026-11-10
 

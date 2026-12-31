@@ -4,6 +4,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Chalk } from "chalk";
+import { Lexer, type Token } from "marked";
 import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
 import { resetCapabilitiesCache, setCapabilities } from "../src/terminal-image.ts";
 import type { Component, TUI } from "../src/tui.ts";
@@ -121,6 +122,76 @@ describe("Markdown component", () => {
 			markdown.render(80);
 			markdown.setText("[a][x]\n\n[x]: https://two.example");
 			assert.ok(stripAnsi(markdown.render(80).join("\n")).includes("https://two.example"));
+		});
+	});
+
+	// #6665: a streaming message re-lexed its whole text on every frame.
+	describe("Streaming lex", () => {
+		afterEach(() => resetCapabilitiesCache());
+
+		function streamed(text: string, step: number): readonly string[] {
+			const markdown = new Markdown("", 1, 0, defaultMarkdownTheme);
+			for (let end = step; end < text.length; end += step) {
+				markdown.setText(text.slice(0, end));
+				const lines = markdown.render(60);
+				const fresh = new Markdown(text.slice(0, end), 1, 0, defaultMarkdownTheme).render(60);
+				assert.deepStrictEqual(lines, fresh, `prefix ${JSON.stringify(text.slice(0, end))}`);
+			}
+			markdown.setText(text);
+			return markdown.render(60);
+		}
+
+		it("runs the inline pass only for blocks that changed", () => {
+			const lexed: string[] = [];
+			const inlineTokens = Lexer.prototype.inlineTokens;
+			Lexer.prototype.inlineTokens = function (this: Lexer, src: string, tokens?: Token[]) {
+				lexed.push(src);
+				return inlineTokens.call(this, src, tokens);
+			};
+			try {
+				const markdown = new Markdown("First **one**.\n\nSecond", 0, 0, defaultMarkdownTheme);
+				markdown.render(80);
+				lexed.length = 0;
+				markdown.setText("First **one**.\n\nSecond grows.\n\nThird");
+				markdown.render(80);
+				assert.deepStrictEqual(lexed, ["Second grows.", "Third"]);
+			} finally {
+				Lexer.prototype.inlineTokens = inlineTokens;
+			}
+		});
+
+		it("renders every streamed prefix as a fresh render does", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: false });
+			const texts = [
+				"# Title\n\nSee issue\n#6665 for details.\n\n- one\n- two\n  - nested *em*\n\n1. Both\n+++ answers\n",
+				"Intro.\n\n```ts\nconst a = 1;\n```\n\n| a | b |\n|---|---|\n| *x* | `y` |\n\n> quote **bold**\n> more\n\nEnd.\n",
+				"One.\n\n<!-- c1 -->\n\n- item\n  <!-- c2 -->\n\nTwo $x^2$.\n\n$$\n\\frac{1}{2}\n$$\n\nThree.\n",
+				// An unclosed inline tag changes how later blocks lex: no autolinks inside <a>, no emphasis inside <pre>.
+				"A <a href=x>open\n\nwww.example.com\n\n</a> www.example.org\n\nB <pre>raw\n\n*not em*\n\n</pre> *em*\n",
+				// Reference definitions resolve links in earlier blocks.
+				"See [foo].\n\nMore [foo].\n\n[foo]: https://a.example\n\nTail [foo].\n",
+				"CRLF **one**\r\n\r\n- a\r\n- b\r\n\r\nTwo\r\n",
+			];
+			for (const text of texts) {
+				for (const step of [1, 5]) {
+					assert.deepStrictEqual(streamed(text, step), new Markdown(text, 1, 0, defaultMarkdownTheme).render(60));
+				}
+			}
+		});
+	});
+
+	describe("Images", () => {
+		it("keeps hard breaks after an inline image as separate rows", () => {
+			setCapabilities({ images: "kitty", trueColor: false, hyperlinks: false });
+			const image = "\x1b_Ga=T,f=100,q=2,c=20,r=3,C=1;AAAA\x1b\\";
+			const markdown = new Markdown(`\`${image}\`  \n\` \`  \n\` \`\n\n- one`, 0, 0, defaultMarkdownTheme);
+			const lines = markdown.render(80);
+			assert.ok(lines.every((line) => !line.includes("\n")));
+			assert.ok(lines[0].includes(image));
+			assert.deepStrictEqual(
+				lines.slice(1).map((line) => stripAnsi(line).trim()),
+				["", "", "", "- one"],
+			);
 		});
 	});
 
@@ -370,6 +441,36 @@ describe("Markdown component", () => {
 			const lines = markdown.render(24).map((line) => stripAnsi(line).trimEnd());
 
 			assert.deepStrictEqual(lines, ["- │ alpha beta gamma", "  │ delta epsilon zeta"]);
+		});
+
+		it("should keep the quote color after list bullets inside blockquotes", async () => {
+			const quoteColor = 0x123456;
+			const theme: MarkdownTheme = {
+				...defaultMarkdownTheme,
+				// Use basic wrappers that do not automatically reopen the outer color after nested resets.
+				quote: (text) => `\x1b[38;2;18;52;86m${text}\x1b[39m`,
+				listBullet: (text) => `\x1b[38;2;129;162;190m${text}\x1b[39m`,
+			};
+
+			setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+			const terminal = new VirtualTerminal(30, 10);
+			const tui: TUI = new TuiMainScreen(terminal);
+			tui.addChild(new Markdown("> - alpha beta gamma delta epsilon\n> 1. one two", 0, 0, theme));
+			tui.start();
+
+			try {
+				await terminal.waitForRender();
+				const viewport = terminal.getViewport();
+				for (const word of ["alpha", "delta", "one"]) {
+					const row = viewport.findIndex((line) => line.includes(word));
+					assert.notStrictEqual(row, -1, `Missing ${word}: ${JSON.stringify(viewport)}`);
+					const col = viewport[row].indexOf(word);
+					assert.strictEqual(getCell(terminal, row, col).getFgColor(), quoteColor, `Wrong color for ${word}`);
+				}
+			} finally {
+				tui.stop();
+				resetCapabilitiesCache();
+			}
 		});
 
 		it("should render and wrap code blocks inside list items", () => {
@@ -961,6 +1062,21 @@ A=
 			assert.deepStrictEqual(shellLines, [shellVariables]);
 		});
 
+		it("keeps Markdown after an unclosed currency dollar sign", () => {
+			const cases = [
+				["Costs +$50 for **this** option.", ["Costs +$50 for this option."]],
+				["**A:** costs +$50 (once).\n**B:** next.", ["A: costs +$50 (once).", "B: next."]],
+				["**A:** costs $x + y\n**B:** next.", ["A: costs $x + y", "B: next."]],
+			] as const;
+
+			for (const [source, expected] of cases) {
+				const lines = new Markdown(source, 0, 0, defaultMarkdownTheme)
+					.render(80)
+					.map((line) => stripAnsi(line).trimEnd());
+				assert.deepStrictEqual(lines, expected);
+			}
+		});
+
 		it("preserves unsupported and incomplete LaTeX exactly", () => {
 			const cases = [String.raw`Unknown $x + \unknown{y}$ after`, String.raw`Streaming $\mathbb{C}^3`];
 
@@ -1497,6 +1613,26 @@ bar`,
 			assert.ok(!barLine?.includes("\x1b[35m"), `bar line should NOT have magenta color: ${barLine}`);
 		});
 
+		// Regression test for https://github.com/earendil-works/pi/issues/12663
+		it("should not apply the default message color to HTML and LaTeX blocks inside blockquotes", () => {
+			const markdown = new Markdown(
+				"> <div>html</div>\n\n> $$\n> latex\n> $$",
+				0,
+				0,
+				defaultMarkdownTheme,
+				{ color: (text) => chalk.magenta(text) },
+				{ renderLatex: false },
+			);
+
+			const lines = markdown.render(80);
+			for (const word of ["html", "latex"]) {
+				const line = lines.find((candidate) => candidate.includes(word));
+				assert.ok(line, `Missing ${word} line: ${JSON.stringify(lines)}`);
+				assert.ok(line.includes("\x1b[3m"), `${word} line should have the quote italic: ${line}`);
+				assert.ok(!line.includes("\x1b[35m"), `${word} line should NOT have magenta color: ${line}`);
+			}
+		});
+
 		it("should apply consistent styling to explicit multiline blockquote", () => {
 			const markdown = new Markdown(
 				`>Foo
@@ -1834,6 +1970,17 @@ bar`,
 			assert.ok(stripAnsi(output).includes("\x1b]8;;\x1b\\.，后面的中文"));
 		});
 
+		it("should not hyperlink a bare URL that runs into a very long line", () => {
+			// A bare URL ends only at whitespace, so it can swallow a long base64 line. Wrapping re-opens
+			// a hyperlink on every line with the full URL, which made the output quadratic in its length.
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const url = `https://example.com/path,data:${"x".repeat(20_000)}`;
+			const output = new Markdown(url, 0, 0, defaultMarkdownTheme).render(80).join("");
+			assert.ok(!output.includes("\x1b]8;"));
+			assert.ok(output.length < 3 * url.length);
+			assert.strictEqual(stripAnsi(output).replace(/\s/g, ""), url);
+		});
+
 		it("should not duplicate URL for autolinked emails", () => {
 			// Hyperlinks capability does not affect the mailto: display check.
 			setCapabilities({ images: null, trueColor: false, hyperlinks: false });
@@ -1918,6 +2065,37 @@ bar`,
 				"Should contain OSC 8 open with mailto URL",
 			);
 			assert.ok(joined.includes("\x1b]8;;\x1b\\"), "Should contain OSC 8 close sequence");
+		});
+
+		it("should render links without an openable target as plain text with the target", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const theme = { ...defaultMarkdownTheme, link: (text: string) => `<${text}>` };
+			const output = new Markdown("[notes](_trash/notes.md) and [\u2026](\u2026)", 0, 0, theme).render(80).join("");
+
+			assert.ok(!output.includes("\x1b]8;;"), "Should not emit a hyperlink");
+			assert.ok(!output.includes("<"), "Should not style as link");
+			assert.strictEqual(stripAnsi(output).trimEnd(), "notes (_trash/notes.md) and \u2026");
+		});
+
+		it("should hyperlink the URL returned by resolveLink", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const theme = { ...defaultMarkdownTheme, resolveLink: (href: string) => `file:///repo/${href}` };
+			const output = new Markdown("[notes](notes.md)", 0, 0, theme).render(80).join("");
+
+			assert.ok(output.includes("\x1b]8;;file:///repo/notes.md\x1b\\"));
+			assert.strictEqual(stripAnsi(output.replace(/\x1b\]8;;[^\x1b]*\x1b\\/g, "")).trimEnd(), "notes");
+		});
+
+		it("should print link targets next to clickable links when showLinkUrls is set", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const theme = { ...defaultMarkdownTheme, showLinkUrls: true };
+			const output = new Markdown("[Pi](https://pi.dev/) https://example.com", 0, 0, theme).render(80).join("");
+
+			assert.ok(output.includes("\x1b]8;;https://pi.dev/\x1b\\"));
+			assert.strictEqual(
+				stripAnsi(output.replace(/\x1b\]8;;[^\x1b]*\x1b\\/g, "")).trimEnd(),
+				"Pi (https://pi.dev/) https://example.com",
+			);
 		});
 
 		it("should use OSC 8 for bare URLs when terminal supports hyperlinks", () => {

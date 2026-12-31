@@ -77,11 +77,11 @@ What happened:
 
 Every async call takes a Chord `Context`, which carries cancellation and its current `TelemetrySpan`. `BACKGROUND_CONTEXT` never cancels and uses a NOOP span. The Harness owns the root adapter; adapters are never stored in a `Context`. Cancelling a wait only cancels that wait, never the work.
 
-`HarnessOptions.identity` sets how model requests identify the app to providers (a pi-ai `ClientIdentity`), merged over `DEFAULT_HARNESS_IDENTITY` (`{ attribution: PI_ATTRIBUTION }`: OpenRouter, NVIDIA NIM, and OpenCode attribution headers name pi). It applies to generation, compaction, hooks, and tools, over the identity the host's `Models` was created with. Pass your app's attribution, for example `{ attribution: { name: "my-app", url: "https://my-app.example" } }`, or `{ attribution: null }` to send none.
+`HarnessOptions.identity` sets how model requests identify the app to providers (a pi-ai `ClientIdentity`), merged over `DEFAULT_HARNESS_IDENTITY` (`{ attribution: PI_ATTRIBUTION, client: "pi-durable" }`: OpenRouter, NVIDIA NIM, and OpenCode attribution headers name pi). It applies to generation, compaction, hooks, and tools, over the identity the host's `Models` was created with. Pass your app's attribution, for example `{ attribution: { name: "my-app", url: "https://my-app.example" } }`, or `{ attribution: null }` to send none.
 
 `HarnessOptions.telemetry` accepts a host-owned `TelemetryContext` from `@earendil-works/pi-telemetry`, with optional `propagation` and `metrics` capabilities; omitted, it is a no-op. `DURABLE_TELEMETRY_SCHEMA`, exported from the package root, documents its typed spans, events, and metrics. Attributes contain IDs and control metadata, never messages, arguments, or results; IDs point to the transcript.
 
-- `pi.durable.submit` covers the public submit call and its commit; for `submit(tx, draft)` it covers the admission only, its `result` is provisional until your commit is stored, and the commit's events go to your commit's context. Each input starts a new root trace with a link to its caller's current span; a write is a child of its caller. Duplicate `requestId` preserves the original submission and carrier. Internal admissions, such as compaction writes, emit events on their phase span without a submit span.
+- `pi.durable.submit` covers the public submit call and its commit; for `admit(tx, draft)` it covers the admission only, its `result` is provisional until your commit is stored, and the commit's events go to your commit's context. Each input starts a new root trace with a link to its caller's current span; a write is a child of its caller. Duplicate `requestId` preserves the original submission and carrier. Internal admissions, such as compaction writes, emit events on their phase span without a submit span.
 - `pi.durable.phase` covers one run or abort phase of every task, including its decision commit, never the next phase, a durable wait, or a restart. Its attributes identify the task, phase, attempt when present, `resumed`, and outcome. Tool phases also identify the tool and call. Nested tasks and background compactions inherit the creating phase; model requests receive that phase context. Hooks add no spans.
 - Failed phase outcomes set error status with a fixed category (`task_faulted`, `task_failed`, or `task_orphaned`) and the outcome's diagnostic message, truncated to 500 characters (the reason for an orphaned task). Diagnostics can contain caller content; no error detail or exception name is recorded. An `aborted` outcome keeps status `ok`, including interruption by close or cancellation.
 - Every `onReport` report also emits a `pi.durable.report` event on its current span. Without a span, the NOOP span drops the event; no root report span is created. Only `type` (the report's `kind`), optional fixed `reason`, `extension`, and `task.id` are recorded; no error payload is included. `pi.durable.reports` counts all reports by `type` only, including those without a span. Clock failures report without a phase context. The `onReport` callback is unchanged.
@@ -161,7 +161,7 @@ const Reminder = defineTask<{ text: string; at: number }, { phase: "wait" } | { 
 
 There is no sleep in the middle of a phase: a phase reruns from its top after a restart, so work after the wait goes in the next phase, and what it needs goes in the checkpoint. `{ status: "sleeping", until, checkpoint }` returned from `runtime.commit()` is the same sleep, committed together with other writes; with `signals` it also wakes on a signal (see [Signals](#signals)), and `until` becomes optional. Retry backoffs and deferred-response polls of the built-in tasks sleep the same way.
 
-The timers of the Session, the scheduler, and its tasks go through `setTimer` (default `setTimeout`), and their times through `now` (default `Date.now`); pass both to run a Harness on a fake clock. The Node.js environment, file watcher, and image worker keep their own timers. Sleep deadlines are stored on `now`, so every process that opens one storage must use the same clock. While scheduling runs, a timer resumes sleeping tasks when they are due and keeps a Node.js process alive meanwhile.
+The timers of the Session, the scheduler, and its tasks go through `setTimer` (default `setTimeout`), and their times through `now` (default `Date.now`); pass both to run a Harness on a fake clock. The Node.js environment, file watcher, image worker, and the pi-images processor's instance keep their own timers. Sleep deadlines are stored on `now`, so every process that opens one storage must use the same clock. While scheduling runs, a timer resumes sleeping tasks when they are due and keeps a Node.js process alive meanwhile.
 
 A host whose process can be evicted, such as a Cloudflare Durable Object, wakes it itself. With `onWake`, the Harness arms no timer for sleeps; it tells the host what `harness.wake()` says whenever that changes: `active` while some task can run now or is running, and `at`, the earliest sleep. The host keeps its alarm armed and calls `resume()` when it fires:
 
@@ -240,8 +240,8 @@ const AskPerson = defineTask<{ question: string }, { phase: "ask" } | { phase: "
 			),
 		answered: async (task, runtime, context) => {
 			// task.state.wake says why: { reason: "signal", signal, key } or { reason: "expired" }.
-			const state = await runtime.readSignal(Answer, "answer", context); // { value }, { expired: true }, or undefined
-			const text = state !== undefined && "value" in state ? state.value.text : null;
+			const state = await runtime.readSignal(Answer, "answer", context); // { kind: "value", value }, { kind: "expired" }, or undefined
+			const text = state?.kind === "value" ? state.value.text : null;
 			await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: text } }), context);
 		},
 	},
@@ -295,16 +295,31 @@ An extension may bring `tools`, `sections`, `hooks`, `wraps` (decorators of a to
 
 `@earendil-works/pi-durable/tools` provides `read`, `write`, `edit`, and `bash`, and the `CodingTools` extension with all four. They touch files and processes only through the call's environment (see [Environment](#environment)).
 
-`read` returns an image file as one image block, which programs calling it get as an `ImageContent`. Limits are the model's `inputLimits.images.resize`, by default 2000x2000 pixels and 4.5 MB of base64. Without an image processor it sends PNG, JPEG, GIF, and WebP files within them (dimensions read from the file's header) as they are, without decoding them, and refuses larger ones and other formats. With one, it decodes every image, turns it upright by its EXIF orientation, converts BMP to PNG, and shrinks it to fit. The Photon-based processor runs on WebAssembly and is only loaded when you import it:
+A path is taken as written, Unicode spaces and a leading `@` included: `write` creates exactly `会議　メモ.md` (with U+3000), never a rewritten name. `read` and `edit` try the path as written first, then the spellings a model commonly gets wrong: a narrow no-break space (U+202F) before AM/PM as in macOS screenshot names, decomposed accents, a curly apostrophe, and the path with its Unicode spaces as plain ones, so `Screenshot 2024-01-01 at 10.00.00 AM.png` typed with a plain space still reads the screenshot. Only the spelling given is varied (a `file://` URL's decoded path), never the working folder, and an entry named as written (also a folder or a dangling link) always wins. Messages and `edit`'s patch name the spelling found; a path that matches nothing fails as written.
+
+`read` returns an image file as one image block, which programs calling it get as an `ImageContent`. Limits are the model's `inputLimits.images.resize`, by default 2000x2000 pixels and 4.5 MB of base64. Without an image processor it sends PNG, JPEG, GIF, and WebP files within them (dimensions read from the file's header) as they are, without decoding them, and refuses larger ones and other formats. With one, it decodes every image, returns one that is already upright, within the limits, and of the inline type it is declared as (read from its bytes) as it is, and otherwise turns it upright by its EXIF orientation, converts BMP to PNG, and shrinks and re-encodes it to fit. Two processors come with the package, both on WebAssembly that loads only when you import it, and both preparing images the same way (one policy, `src/images/encode.ts`):
+
+- **pi-images** (`/images/pi-images`, on `@earendil-works/pi-images`) streams PNG rows and decodes JPEG at a reduced size into an area filter, so it never holds a large source whole: a 12-megapixel photo fits into 2000x2000 in about 0.2 s with an 18 MiB peak. Its memory goes with its instance, which it keeps for a burst of images and drops `idleMs` after the last (default 1 s; in a worker thread, it keeps it as long as the thread lives); the dropped instance's memory goes at the engine's next collection, which an idle process may not run for a while, so a host that wants it back at once passes `onDropped`, called once per dropped instance (in Node with `--expose-gc`: `onDropped: () => gc()`, one full collection of a few milliseconds per burst); a job settles at its largest image's peak. A decompression bomb past its 512 MiB ceiling is left out like an image that does not decode. A 12-megapixel JPEG fits well within a Cloudflare isolate's 128 MB; a 12-megapixel lossless WebP without alpha peaks at 92 MiB, which leaves little beside it.
+- **Photon** (`/images`) decodes the whole image and resizes with Lanczos3, slightly sharper: about 1.4 s and 229 MiB of WebAssembly memory for the same photo, which never shrinks while Photon is loaded.
 
 ```typescript
-import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node"; // or /images/cloudflare, or createPhotonImages(wasm) from /images
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node"; // or /images/pi-images/cloudflare, or createPiImages(module) from /images/pi-images
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 
-registry.install(createCodingTools({ images: await createNodePhotonImages() }));
+registry.install(createCodingTools({ images: await createNodePiImages({ worker: false }) }));
 ```
 
-A model without image input sees a placeholder instead of the image, and `read` says so in a diagnostic. `/images/node` prepares images in a worker thread, so a large photo (a second or two of work) never blocks the event loop; the worker exits after 30 s without images, freeing Photon's WebAssembly memory (`createNodePhotonImages({ worker: false, idleMs })`). Elsewhere, `createPhotonImages()` and `/images/cloudflare` work on the calling thread, and decoding takes the image's full size in WebAssembly memory, which does not shrink again; leave the processor out on memory-constrained hosts such as Cloudflare Workers unless images stay small.
+Images also reach the model through other tools' results (an MCP tool, code mode's `image()`) and through a host's input. `@earendil-works/pi-durable/images/fit` fits those to the conversation model's limits with any processor, before they are stored, so the transcript, and the provider's prompt cache, never changes later. `createFitImagesExtension(images)` is an `afterTool` hook for every result the model gets, and says what changed in an `info` diagnostic; `fitImage(bytes, mimeType, imageLimits(model), images)` fits an attachment before the host submits it, and returns notes for the model. Every image is decoded, as the coding agent does, so a damaged one never reaches the transcript; one that cannot be prepared is left out with a note.
+
+```typescript
+import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
+
+const images = await createNodePiImages({ worker: false });
+registry.install(createCodingTools({ images }));
+registry.install(createFitImagesExtension(images));
+```
+
+A model without image input sees a placeholder instead of the image, decided per request, so an image read under such a model still reaches a vision model the conversation switches to; `read` names such a model in `details.imageUnsupportedByModel` for UIs. Both Node entries (`/images/node`, `/images/pi-images/node`) prepare images in a worker thread by default, so a large photo never blocks the event loop; the worker exits after 30 s without images, freeing what it holds (`{ worker: false, idleMs }` prepares them on the calling thread). On the calling thread, pi-images blocks for its 0.2 to 0.8 s and gives its memory back after the burst; Photon blocks for a second or two and keeps its memory. `/images/cloudflare` and `/images/pi-images/cloudflare` import the WebAssembly as a Workers module and prepare on the calling thread; on memory-constrained hosts such as Cloudflare Workers, use pi-images, or leave Photon out unless images stay small.
 
 Define your own tool with a JSON Schema, built here with `@earendil-works/pi-schema`. `defineTool()` types `args` from `parameters` (through pi-schema's `Static`; other JSON Schema gives `unknown`), which the Harness coerces and validates before `execute()`. `api.output()` streams running output, which becomes the result when `execute()` returns no `output`:
 
@@ -341,7 +356,7 @@ const lines = defineTool({
 });
 ```
 
-A missing, undeclared, or invalid `structuredOutput` turns a nested call's result into an error result with an `invalid_structured_output` diagnostic; for a call the model made, which never sees it, it is dropped and reported through `onReport`. An error result may omit it, and programs then find its text in a `tool_error` diagnostic; error results the Harness writes itself (blocked, invalid, interrupted, aborted) carry none, even when an `afterTool` hook returns one, and their `diagnostics` say what went wrong; one a hook turns into a success gives a schema-less tool's program its output. An `afterTool` hook that redacts a schema tool's `output` must redact its `structuredOutput` too. The built-in `bash` returns `{ output, truncated, fullOutputPath?, exitCode }`, where `output` is the retained tail the model sees, read with `api.retainedOutput()`, and answers a nonzero exit with an error result that still carries it. The built-in `read` returns a text file's text as a string and an image as its `ImageContent`, which code mode's `image()` shows.
+A missing, undeclared, or invalid `structuredOutput` turns a nested call's result into an error result with an `invalid_structured_output` diagnostic; for a call the model made, which never sees it, it is dropped and reported through `onReport`. An error result may omit it, and programs then find its text in a `tool_error` diagnostic; error results the Harness writes itself (blocked, invalid, interrupted, aborted) carry none, even when an `afterTool` hook returns one, and their `diagnostics` say what went wrong; one a hook turns into a success gives a schema-less tool's program its output. An `afterTool` hook that redacts a schema tool's `output` must redact its `structuredOutput` too. The built-in `bash` returns `{ output, truncated, fullOutputPath?, exitCode }`, where `output` is the command's whole output up to 1 MiB (or the tool's `maxBytes`, when higher), also when the model would see only its last 2,000 lines or 50 KB; longer output keeps its first and last half of that around a `[... N bytes omitted ...]` line, with `truncated: true`. (`output` is the retained tail, `api.retainedOutput()`, when the full output's file cannot be read or a wrapper set `api.outputWindow` to `undefined`, as one that transforms `api.output` must.) The value is only for programs: a tool whose value costs work can check `api.caller` (`"model"` or `"tools"`), as `bash` does before it reads that file. It answers a nonzero exit with an error result that still carries it. The built-in `read` returns a text file's text as a string and an image as its `ImageContent`, which code mode's `image()` shows.
 
 A later extension's tool with the same name replaces an earlier one where both are selected, and `wrapTool()` decorates whichever tool won:
 
@@ -371,17 +386,18 @@ const testsPass = defineTool({
 });
 ```
 
-- The caller gets the nested call's `taskId`, `structuredOutput`, `details`, `diagnostics`, `usage`, and `isError`, not the `output` meant for the model. A blocked, invalid, failed, or aborted nested call returns an `isError` result. `executeTool()` itself rejects once `execute()` has returned, when the caller is aborted, or when the Harness closes; cancelling its `context` stops only the wait.
+- The caller gets the nested call's `taskId`, `structuredOutput`, `details`, `diagnostics`, `usage`, `isError`, and `subject` (below), not the `output` meant for the model. A blocked, invalid, failed, or aborted nested call returns an `isError` result. `executeTool()` itself rejects once `execute()` has returned, when the caller is aborted, or when the Harness closes; cancelling its `context` stops only the wait.
 - Hooks see a nested call's `call.parent`, so a guard can treat calls from scripts differently.
 - While the caller runs, its nested calls show in `docs["pi.live"].nestedTools`, with their caller's `parentCallId` and `parentTaskId`, the arguments they run with, and a `summary` (error, duration, usage) once done; a nested call's full result is in its caller's `NestedCallDoc` while the caller runs. `progress: false` keeps a nested call's running output out of `pi.live`. Before the caller settles, nested calls it left running are aborted, also those an earlier attempt made. The caller's result message does not list its nested calls; their task records keep them.
 - Each nested call has a key, its position among the caller's nested calls unless the caller passes `{ key }`. A replay-safe caller that reruns after a crash and calls in the same order, or passes the same keys, gets the nested calls it already made back, finished or still running, instead of starting them again. A nested call the crash interrupted before its result was committed follows its own `replay` policy, so a replay-safe tool with external effects still needs its own idempotency. A caller that is not replay-safe never reruns, so after a restart its unfinished nested calls are abandoned, with everything they own, before they run again.
 - A nested call's `usage` is counted under its own tool; passing it on in the caller's result counts it twice.
-- Nested results are not kept: they live in the caller's task documents (`NestedCallDoc`, one per nested call, keyed by its key, holding `{ taskId, result? }`) only until the caller settles. The nested call's task record keeps only a small receipt. A stored result is exactly what `executeTool()` returns, without the model's `output`, so an image or a `bash` tail is stored once.
+- Nested results are not kept: they live in the caller's task documents (`NestedCallDoc`, one per nested call, keyed by its key, holding `{ taskId, result? }`) only until the caller settles. The nested call's task record keeps only a small receipt. A stored result is exactly what `executeTool()` returns, without the model's `output`, so an image or a `bash` output (up to 1 MiB, or its `maxBytes`) is stored once, until then.
+- A caller that lists its nested calls (code mode's `details.calls`) keeps their arguments only cut for display, so a `write` whose content comes before its path loses the file; and the listed arguments are the request, which a hook may have changed. A tool declares what such a list keeps with `subject(args, outcome?)`, a small object from the call's recorded final arguments (after `prepareArguments`, validation and `beforeTool`) and, for a call that completed without error, its `outcome` (`{ structuredOutput, details }`: what came of it, such as a terminal the call opened, which no argument names); `write` and `edit` declare `{ path }`. The nested result carries it as `subject` for every call that reached intent, whatever its ending (none for one that was unavailable, invalid or blocked, none for model-issued calls). Keep `subject()` pure and fast: it is called once per settling attempt, so again when an abort wins before the result is committed or a crash cuts the attempt off; only the committed result keeps a value, and a stored result is never computed again. At most 1,024 characters of JSON: a longer subject, one that is not strict JSON, or a throw is dropped whole with a `subject_dropped` warning, and reported through `onReport`.
 - Nothing bounds how deeply calls nest; a tool with the default `callers` may even call itself. Restrict `callers` where that matters (below).
 
 ### Tools that park
 
-A tool that waits for the outside world (a CI webhook, a person, a slow job) returns a park instead of a result: `{ sleep: { signals?, until?, checkpoint? } }` or `{ wait: { on, policy, checkpoint? } }` for tasks the call owns. The call then holds no process. Once woken, `execute()` runs again with the same arguments, `api.wake` saying why and `api.checkpoint` holding what it parked with; on a fresh call both are `undefined`. `cancel` cleans up external work when the call is stopped while parked:
+A tool that waits for the outside world (a CI webhook, a person, a slow job) returns a park instead of a result: `{ kind: "sleep", signals?, until?, checkpoint? }` or `{ kind: "wait", on, policy, checkpoint? }` for tasks the call owns. The call then holds no process. Once woken, `execute()` runs again with the same arguments, `api.wake` saying why and `api.checkpoint` holding what it parked with; on a fresh call both are `undefined`. `cancel` cleans up external work when the call is stopped while parked:
 
 ```typescript
 const HOUR = 60 * 60 * 1000;
@@ -395,7 +411,7 @@ const runCi = defineTool<typeof CiParameters, JsonValue, { buildId: string }>({
 	replay: "safe",
 	async execute({ ref }, api, context) {
 		const state = await api.readSignal(CiResult, "done", context);
-		if (state !== undefined && "value" in state) {
+		if (state?.kind === "value") {
 			return { output: [{ type: "text", text: `CI ${state.value.status}: ${state.value.logUrl}` }], isError: state.value.status !== "passed" };
 		}
 		if (state !== undefined) return { output: [{ type: "text", text: "CI never reported" }], isError: true };
@@ -403,7 +419,7 @@ const runCi = defineTool<typeof CiParameters, JsonValue, { buildId: string }>({
 		const runId = await api.memo("ci.run", crypto.randomUUID(), context);
 		await webhooks.expect(runId, api.taskId, CiResult, "done", context); // your registry: the webhook signals this task
 		const build = await ci.trigger({ ref, idempotencyKey: runId }, context);
-		return { sleep: { checkpoint: { buildId: build.id }, signals: [CiResult.key("done")], until: api.now() + 2 * HOUR } };
+		return { kind: "sleep", checkpoint: { buildId: build.id }, signals: [CiResult.key("done")], until: api.now() + 2 * HOUR };
 	},
 	// Runs when the call is stopped while parked; may run more than once.
 	async cancel(_args, api, context) {
@@ -415,7 +431,7 @@ const runCi = defineTool<typeof CiParameters, JsonValue, { buildId: string }>({
 
 - **Crashes:** a crash before the park is stored reruns a replay-safe `execute()`, which is why the idempotency key is memoized first. A restart while the call is parked runs no tool code, also for a tool that is not replay-safe, and keeps its nested calls and children.
 - **`cancel`:** runs when a parked call, or a woken one cut off before it parked again, is aborted, and before a woken replay-unsafe run ends `interrupted`. It also runs in the run itself when an abort mark refuses its park, with that park's checkpoint, which was never stored. In it, `api.wake` is `undefined`, `api.checkpoint` is the last park's, and it cannot start nested calls or tasks. It does not run for a first run cut off before it parked: find that work by the idempotency key.
-- **Parallel children:** `api.executeTool(name, args, context, { key, wait: false })` starts a nested call and returns `{ taskId, result(context) }` at once; park with `{ wait: { on: [taskId, ...], policy: "any" } }` and read `api.wake.ended`. `api.createTask(task, input, { ownership, key })` finds the same task again by key. After a wake, nested calls and child tasks need explicit keys, since positions may mean other calls. Awaiting `executeTool()` normally keeps the caller's process even while the nested call is parked.
+- **Parallel children:** `api.executeTool(name, args, context, { key, wait: false })` starts a nested call and returns `{ taskId, result(context) }` at once; park with `{ wait: { on: [taskId, ...], policy: "any" } }` and read `api.wake.ended`. `api.createTask(task, input, { ownership, key })` finds the same task again by key. After a wake, nested calls and child tasks need explicit keys, since positions may mean other calls. Awaiting `executeTool()` normally keeps the caller's process even while the nested call is parked; code mode parks on its scripts' parked calls itself (see [Code Mode](#code-mode)).
 - **Subagents:** submit to the child with `notify: { taskId: api.taskId, key: "answered" }` and park on `SubmissionSettled.key("answered")`; the child's settled record is the signal's value.
 - **Slots and results:** a parked call's `pi.live` slot is `sleeping` or `waiting`, without output; details and diagnostics carry over to the next run. `durationMs` is the whole span from the call's start, parks included. A park that breaks a rule (both `sleep` and `wait`, a used key, a task the call does not own) ends the call with an `invalid_park` error result. Wrappers never park: they return their base's park unchanged.
 
@@ -454,9 +470,13 @@ import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 registry.install(createCodemodeExtension({ sandbox: new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 }) }));
 ```
 
-The extension also adds a `codemode` prompt section listing the tools scripts can call, as TypeScript declarations within a token budget; scripts find the others with `searchTools()`, `describeTool()`, and `describeNamespace()`. Group tools by name prefix with `namespaces: [{ name, description, prefix }]`, for example an MCP server's `mcp__github__`. The result reads like the coding agent's: a header, the script's output, and on failure the calls already made; text past `max_output_tokens` is cut, with the full text in a temp file. Scripts also get `models.*`: the model catalog, `models.classify()`, and `models.generateImages()`, which run as nested calls of internal tools (`models: false` turns them off). On Cloudflare, pass a `RemoteCodemodeSandbox` instead. Closing the sandbox while a script runs (for example when shutting down) is not an outcome: the script resumes with the next process's sandbox. A failed nested call rejects in the script with its error text, unless the tool declares a schema and returned its own value with the error: `tools.bash` resolves with `{ output, exitCode, ... }` also for a nonzero exit, so scripts check `exitCode`. `store(key, value)` and `load(key)` keep JSON values per conversation; a fork sees them as they were at its entry.
+The extension also adds a `codemode` prompt section listing the namespaces of the tools scripts can call, one line each, and the names of the other tools the model is not offered. For the tools the model is offered it says only what scripts get from those that do not resolve to their text (`` `tools.bash()` to `{ output, exitCode, ... }` ``), which their declarations do not tell. Scripts look up APIs with `api(...)` (pi-codemode's `discover()`): a namespace's signatures, or an index of its tool names when it is large; tools by name, with their whole description; or a search, `{ query, namespace? }`. Answers are journaled like any global's, so a resumed script sees what the first run saw. `searchTools()`, `describeTool()`, and `describeNamespace()` still answer for scripts written against them. `inlineBudget` (estimated tokens, default 0) adds tool declarations to the section as far as it allows. Group tools into namespaces by declaring one on the extension that brings them, `namespace: { name, description, instructions? }`, for example one extension per MCP server: the section lists every selected extension's namespace with its one-line description (also before it has tools), and `api()` shows its instructions with its tools. A tool may declare its own `namespace` instead, so one extension can group its tools in several namespaces (one per MCP server); such a namespace is listed only while one of its tools is there, so the section changes as its tools come and go. Write a tool's description so its first sentence stands alone (indexes and search results show only that), put the contract (formats, ids, units, paging) in the parameter and output field descriptions, which every signature shows, and word errors so they say the fix. The result reads like the coding agent's: a header, the script's output, and on failure the calls already made; text past `max_output_tokens` is cut, with the full text in a temp file. Its `details.calls` list the script's tool calls in order (name, arguments cut for display, status, duration, error), each with its `subject` whole where the tool declares `subject()` (a script's `write` keeps the `{ path }` it wrote), so a UI can show what the script made after the run ended. Scripts also get `models.*`: the model catalog, `models.classify()`, and `models.generateImages()`, which run as nested calls of internal tools (`models: false` turns them off). On Cloudflare, pass a `RemoteCodemodeSandbox` instead. Closing the sandbox while a script runs (for example when shutting down) is not an outcome: the script resumes with the next process's sandbox. A failed nested call rejects in the script with its error text, unless the tool declares a schema and returned its own value with the error: `tools.bash` resolves with `{ output, exitCode, ... }` also for a nonzero exit, so scripts check `exitCode`. `store(key, value)` and `load(key)` keep JSON values per conversation; a fork sees them as they were at its entry. The model calls tools the section names directly at times: such a call, of a tool only scripts reach, fails saying to call it from a script, as `` `await tools.<name>(args)` ``, where the bare "Tool X is not available" left the model guessing.
+
+Tools that arrive while a script runs, such as those of an MCP server that is still connecting: mark the namespace `pending: true`, declared on its extension (`namespace`, or `namespaces` for several) before it has tools. Its tools are named `<namespace>__<tool>`. While none of them are there, the section lists the namespace as connecting. A script may call `tools.<namespace>__<tool>` (or `tools.<namespace>.<tool>`, spelled in any case) already: the nested call (`executeTool()` with `namespace`) resolves the name among the namespace's tools, waits until the tool is installed, at most a minute, and then runs under the tool's name; every registry change looks again. Once no declaration marks the namespace pending, a call to a tool it did not bring fails as unavailable, saying which tools the namespace has; one still pending after the minute fails saying it is still connecting. So the extension drops `pending` when the server's tools are listed or its connection failed. `api()` answers from the tools as they were when the script started, and says how to reach a connecting namespace's tools.
 
 How it survives a restart: the sandbox runs the script deterministically (a virtual clock, seeded randomness, UTC), and the tool writes each result the script gets to a journal before handing it over. After a restart, the tool runs the script again and hands it the journaled results in the same order, so it makes the same calls with the same arguments; these reattach to their nested calls by key, and then the script continues. A rerun ends the call with an error instead when the script takes another path than before, when the sandbox's fingerprint or the code mode version changed, or when its `timeout_ms` passed meanwhile. A nested call running at the restart follows its own replay policy.
+
+Waiting on a person: a script whose only outstanding calls are parked (their slot in `docs["pi.live"].nestedTools` is `sleeping` or `waiting`, also while a woken gate asks again), for example by an approval [gate](#gates-before-a-tool-runs), parks too. Its VM stops, nothing is decided, and the code mode call waits on those calls' tasks, so `harness.wake()` is not `active` and a process that exits when idle may exit. When one of them ends, the call wakes and replays the script the same way it does after a restart, delivers the result, and goes on; it parks again if it waits on parked calls again. With `Promise.race`, the first call to end wins, also when several ended while nothing ran. A script with `timeout_ms` keeps its deadline while parked: a timer task beside its calls ends it at the original deadline (`wake().at` is set meanwhile), with the calls it made listed as a failed script lists them. That timer comes with `createCodemodeExtension()`; with only the code mode tool installed (`createCodemodeTool()`), a timed script does not park. A script waiting on a global, a model call, or a nested call that is still running keeps running.
 
 ## System Prompt
 
@@ -466,7 +486,7 @@ The system prompt is built from the selected extensions' sections, rendered in o
 section("cwd", (input) => input.env?.cwd); // rendered as <cwd>\n...\n</cwd>; undefined omits it
 ```
 
-A conversation's `instructions` render last, as the section `instructions`. Sections and tool changes are stored as positional system entries in the transcript. Only what changed is sent again, which keeps provider prompt caches warm. A section that returns something different every time, such as the current time, defeats that.
+A conversation's `instructions` render last, as the section `instructions`. Sections and tool changes are stored as positional system entries in the transcript. After a compaction or reset, preparation writes a complete baseline. Otherwise a request appends an entry only when a section's text or a tool's declaration changed (the same ones in another order send nothing), and it carries only what changed. A section change preserves the preceding messages on models that accept positional system updates; on others it changes the leading prompt. Tool changes may update the request's top-level tool list and break the prefix even on a model with positional system messages. A section that returns something different every time, such as the current time, sends an update with every request. A changed section keeps its place; a new one, one back after a removal, or a new or changed tool comes after the others until a compaction's baseline lists them in order again.
 
 ## Per-Conversation Agent
 
@@ -607,7 +627,7 @@ render(await transcript.fillGap(gap, context)); // the next page of a gap item
 const resumed = await root.watch(context, transcript.resume);
 ```
 
-Entries never change once committed, so a merge only adds; one that adds nothing returns the same `items` array. See `test/examples/31-transcript.ts`.
+Entries never change once committed, so a merge only adds; one that adds nothing returns the same `items` array, and an item that stays (an entry, the `earlier` marker, a gap whose bounds stay) keeps its object, so a UI may key a gap's state by its item. An empty window at or before `newest`, such as an older value, changes nothing. See `test/examples/31-transcript.ts`.
 
 Watches are Chord's `WatchHandle` (exported by `@earendil-works/chord/watch`; Durable re-exports it). The listener gets one `WatchCall` per call, tagged by `kind`, and the newest commit's context: `{ kind: "value", value, ops, retired }`. Chord's watches also have `{ kind: "failed", error }` calls for failures a source recovers from; Durable's failures are final, so a Durable watch never sends one and ends instead. A watch ends once, and `closed` (or `stop()`) gives a `WatchEnd` tagged by `kind`: `stopped`, `aborted` (its acquisition context was aborted), `ended` (the Harness closed, or a task document's task ended), `listener_error`, or `failed` (the Harness failed). An ended watch keeps its last value and no longer references the Harness.
 
@@ -632,13 +652,13 @@ await root.submit({ type: "write", entry: { kind: "app.note", data: "user opened
 - **Steers** are placed after the current tool round and join the running work.
 - **Follow-ups** are placed when the run answers, and start the next run.
 - **`whenIdle: "reject"`** refuses an input when no run is working, so it never starts a run of its own. With `whenBusy: "steer"`, it steers the current run or throws `ConversationIdle`. A run that answered and waits for its [after-run tasks](#work-at-the-end-of-a-run) is still working, so such an input queues and starts the next run.
-- **`submit(tx, draft)`** admits inside your own commit, with the same rules, and returns the submission's ID. Your checks, the admission, and your writes are stored together or not at all:
+- **`admit(tx, draft)`** admits inside your own commit, with the same rules, and returns the submission's ID. Your checks, the admission, and your writes are stored together or not at all:
 
   ```typescript
   const id = await harness.commit(async (tx) => {
     const chat = await tx.doc(MyChat, root.id); // your own conversation document
     if (chat.muted.includes(userId)) throw new Error("Muted");
-    const id = await root.submit(tx, { type: "input", content: text, whenBusy: "steer", whenIdle: "reject" });
+    const id = await root.admit(tx, { type: "input", content: text, whenBusy: "steer", whenIdle: "reject" });
     chat.sent.push({ id, userId }); // your own state, same commit
     return id;
   }, context);
@@ -679,7 +699,7 @@ await root.submit(
 // placed as { kind: "chat.mention", data: { author: "ann", ... }, model: [{ role: "user", content: "ann: can you check the build?" }] }
 ```
 
-It behaves like any other input: it starts a run, steers, follows up, or rejects, and is answered. While queued, its inbox item carries the entry. The kind must not start with `pi.`.
+It behaves like any other input: it starts a run, steers, follows up, or rejects, and is answered. While queued, its inbox item carries the entry. Kinds starting with `pi.` are reserved for pi core (Durable and the pi app built on it) by convention; name yours under a prefix of your own.
 
 ## Reset and Handoff
 
@@ -758,12 +778,12 @@ const Guard = defineExtension({
 	name: "guard",
 	hooks: [
 		hook(ToolTask, { beforeTool: (call) => (call.name === "bash" ? { block: "bash is disabled here" } : undefined) }),
-		hook(GenerationTask, { onYield: (answer) => (needsMoreWork(answer) ? { continue: "Keep going." } : undefined) }),
+		hook(GenerationTask, { onYield: (answer) => (needsMoreWork(answer) ? { kind: "continue", continue: "Keep going." } : undefined) }),
 	],
 });
 ```
 
-- **Generation:** `beforeRequest` (replace the messages of one request), `beforeProviderRequest` (replace the provider request body of one request, e.g. to set a provider-specific field), `afterResponse`, `onYield` (continue the run with another user message, or tasks that decide whether the answer stands), `afterTools` (runs once a round's tools are done; may return tasks to run before the round ends), and `afterRun` (tasks to run before the run ends). Tasks are built with `hookTask()` (below).
+- **Generation:** `beforeRequest` (replace the messages of one request), `beforeProviderRequest` (replace the provider request body of one request, e.g. to set a provider-specific field), `afterResponse`, `onYield` (continue the run with another user message, or tasks that decide whether the answer stands), `afterTools` (runs once a round's tools are done; may return tasks to run before the round ends), `afterRun` (tasks to run before the run ends), and `onRunEnd` (observe every run's end, [below](#seeing-every-run-end)). Tasks are built with `hookTask()` (below).
 - **Tools:** `beforeTool` (block, rewrite arguments, or make the call wait, below) and `afterTool` (replace the result). `afterTool` sees every result a tool task writes, also the error results the Harness writes itself (unavailable, invalid, blocked, interrupted, restart limit, aborted), told apart by their diagnostic code; past `settings.restartLimit` it no longer runs. On an abort it runs inside the abort handler, so a slow hook delays `abort()`.
 
 To limit a hook to some conversations, select its extension only there, for example with `configure({ extensions: { add: [Guard] } })`.
@@ -789,7 +809,7 @@ const Approvals = defineExtension({
 				// One deadline per question: later passes reuse the memoized one.
 				const until = await api.memo(`approvals.until.${key}`, api.now() + DAY, context);
 				if (state === undefined) return { sleep: { signals: [Approval.key(key)], until } };
-				if ("expired" in state) return { block: "No approval within a day" };
+				if (state.kind === "expired") return { block: "No approval within a day" };
 				return state.value.allow ? undefined : { block: "Not approved" };
 			},
 		}),
@@ -834,7 +854,7 @@ const TestsAfterEdits = defineExtension({
 - **The answer first:** the answer is committed and the run's inputs settle `done` before the hooks are asked, so `Submission.wait()` resolves at the answer.
 - **Busy until done:** `pi.live.run` stays, with `run.afterRun` listing the tasks, so the conversation is busy and `waitForIdle()` includes them; Stop aborts them; a crash resumes them. A crash before they exist asks the hooks again, never twice once they do.
 - **Input meanwhile:** steers and follow-ups queue and start the next run once the tasks are done; `whenBusy: "reject"` and a continue throw `ConversationBusy`.
-- **Results for the model:** a task gets its conversation's handle before its commit, `const handle = (await runtime.conversation(runtime.conversationId, context))!`, and admits a write or a follow-up (say "the tests failed: ...") inside it with `handle.submit(tx, draft)`, before its own table writes. Both are placed when the run ends: a write before any queued user input, a follow-up in queue order with the rest. A follow-up starts a fix run, which asks `afterRun` again with a fresh turn budget, so cap such loops in your extension.
+- **Results for the model:** a task gets its conversation's handle before its commit, `const handle = (await runtime.conversation(runtime.conversationId, context))!`, and admits a write or a follow-up (say "the tests failed: ...") inside it with `handle.admit(tx, draft)`, before its own table writes. Both are placed when the run ends: a write before any queued user input, a follow-up in queue order with the rest. A follow-up starts a fix run, which asks `afterRun` again with a fresh turn budget, so cap such loops in your extension.
 - **Broken requests** (an uninstalled or built-in task, a non-JSON input, a throwing `initial()`) are reported through `onReport` against the hook's extension and skipped; the run still ends.
 
 ### Work before an answer stands, and after a round
@@ -860,6 +880,31 @@ const Reviewer = defineExtension({
 - **`afterTools` tasks run before the round ends.** One that completes with `{ terminate: true }` ends the run, as a round whose calls all asked to terminate; one that wants the agent to change course submits a steer in its terminal commit. Any other result than `null` or an `AfterToolsDecision` is reported and ignored.
 - **Parking:** these tasks may sleep on a signal, for example a person's answer, so the Session holds no process while it waits.
 
+### Seeing every run end
+
+An `onRunEnd` hook observes each run's end, however it ended: answered, ended by a `terminate` round, failed with any `runFailure` reason, aborted, or reset. It suits state a host keeps in memory per run, such as a status line or a timer that should stop when the run does:
+
+```typescript
+const Status = defineExtension({
+	name: "status",
+	hooks: [
+		hook(GenerationTask, {
+			onRunEnd: (end, api) => {
+				// end.kind: "answered" (reason "answer" or "terminate", `answer`, `cut` when its after-answer tasks were stopped)
+				// or "unanswered" (reason and detail as in `pi.live.runFailure`)
+				statusLine.set(api.conversationId, end.kind === "answered" ? "done" : `stopped: ${end.reason}`);
+			},
+		}),
+	],
+});
+```
+
+- **Once, after the end is committed:** the commit that ends a run is the only one that reports it. The hook is called one microtask after that commit is published, before the waits that commit resolves continue and before the conversation's next run asks any hook, so the end of one run always comes before the start of the next, also when the next run started in the same commit. When `afterRun` holds the run, `Submission.wait()` already resolved at the answer, before the run's end.
+- **What it gets:** `end.taskId` (the generation that ended it, unique per end), and `end.first` and `end.last`, which bound the run's history for `api.entries({ minEntryId: first, maxEntryId: last })`. `api` reads committed state only; the hook has no task, no memos, and cannot change anything.
+- **Never awaited:** a slow hook delays nothing, and its context aborts when the Harness closes. A throw or rejection is reported through `onReport` against the hook's extension, except a rejection after that abort.
+- **Not on continuations:** an `onYield` continuation, the next request after a tool round, and a handoff are the same run; a reset or a write while idle ends no run.
+- **Not redelivered:** the process that commits the end calls the hook, or none does: a crash right after the end loses the call, and a reopened Harness never makes it. A run a crash or close cut off ends in the next process, which calls it then. Work that must not be lost goes into a task (`afterRun`), and `pi.live.runFailure` keeps why the newest run failed.
+
 ## More Conversations and Forks
 
 ```typescript
@@ -871,7 +916,7 @@ A fork sees its parent's entries up to `entryId` and continues independently. It
 
 ## Abort and Subagents
 
-`await root.abort(context)` stops a conversation: queued inputs are withdrawn (queued writes stay), every task of its current work is aborted, and the call resolves once the conversation is idle.
+`await root.abort(context)` stops a conversation: queued inputs are withdrawn (queued writes stay, and so do inputs submitted with `onAbort: "keep"`), every task of its current work is aborted, and the call resolves once the conversation is idle, with the inputs it withdrew (`ConversationAbortResult`, `{ withdrawn }`, each its `pi.inbox` item with its conversation). They are decided in the commit that marks the run, so a host can hand each back to its sender without missing one that arrived while it prepared the abort.
 
 A conversation can be **owned** by a task. A subagent tool creates its child inside `api.commit()` with `ownership: { kind: "task", taskId: api.taskId }`, then drives it through `api.conversation(id)`:
 
@@ -1007,6 +1052,13 @@ Each conversation keeps token and cost totals in `docs["pi.usage"]`: per `provid
 const usage = await harness.usage(context); // { models: { "openai/gpt-6-sol": Usage }, tools: {...} }
 ```
 
+A host adds spend that is no entry, such as a prompt cache refresh it sends itself, with `recordUsage(tx, conversationId,
+bucket, key, usage)` in a commit of its own: the same totals, in the same keys.
+
+```typescript
+await harness.commit((tx) => recordUsage(tx, conversationId, "models", `${provider}/${model}`, usage), context);
+```
+
 ## Storage
 
 | Backend | Import | Notes |
@@ -1014,7 +1066,7 @@ const usage = await harness.usage(context); // { models: { "openai/gpt-6-sol": U
 | Memory | `MemoryStorage` from the package root | Nothing is persisted. |
 | IndexedDB | `IndexedDbStorage.open(name)` from `@earendil-works/pi-durable/storage/indexeddb` | Browser-only storage in one IndexedDB database. |
 | SQLite | `openNodeSqliteStorage(file)` from `@earendil-works/pi-durable/storage/sqlite/node` | One database file. WAL mode with `synchronous = NORMAL`: commits survive process crashes; the newest may be lost on power or host failure. |
-| JSONL | `openNodeJsonlStorage(directory, context)` from `@earendil-works/pi-durable/storage/jsonl/node` | Append-only files in one directory. Pass `{ fsync: true }` to flush before each commit marker, `{ readOnly: true }` to view a directory another process writes. Keeps the whole history in memory too, so memory grows with it; use SQLite for long-running agents. |
+| JSONL | `openNodeJsonlStorage(directory, context)` from `@earendil-works/pi-durable/storage/jsonl/node` | Append-only files in one directory. Pass `{ fsync: true }` to flush the files a commit wrote, and the directory when the commit created one, before its marker, `{ readOnly: true }` to view a directory another process writes. Keeps the whole history in memory too, so memory grows with it; use SQLite for long-running agents. |
 | Cloudflare Durable Object | `openDurableObjectSqliteStorage(ctx.storage)` from `@earendil-works/pi-durable/storage/sqlite/cloudflare` | The SQLite storage of one SQLite-backed Durable Object; commits are its storage transactions. |
 
 In a browser, open IndexedDB storage with `await IndexedDbStorage.open(name)`. One owner must hold the database at a
@@ -1115,7 +1167,7 @@ node --conditions=source --experimental-strip-types test/examples/13-chat.ts
 | [31-transcript](test/examples/31-transcript.ts) | A client's transcript over the windowed view: live appends, a stall with a gap, loading it and earlier pages, and resuming with `from` |
 | [32-tests-after-edits](test/examples/32-tests-after-edits.ts) | An `afterRun` hook that runs the tests after every run that edited files, a fix run when they fail, and input waiting for them |
 | [33-turn-limit-and-continue](test/examples/33-turn-limit-and-continue.ts) | A per-conversation turn limit, `runFailure`, and continuing without a user message |
-| [34-submit-in-commit](test/examples/34-submit-in-commit.ts) | Admitting a visitor's steer inside the host's own commit with `submit(tx, draft)` and `whenIdle: "reject"` |
+| [34-submit-in-commit](test/examples/34-submit-in-commit.ts) | Admitting a visitor's steer inside the host's own commit with `admit(tx, draft)` and `whenIdle: "reject"` |
 | [35-durable-on-the-store](test/examples/35-durable-on-the-store.ts) | A Harness on `StoreStorage` in a Chord host's store, next to a Chord object's own table: one commit queue, one id allocator, one export |
 | [36-durable-views](test/examples/36-durable-views.ts) | A Chord object following a Durable view with `self.follow`: its frames and a member reading the followed value |
 | [37-harness-registry](test/examples/37-harness-registry.ts) | A Harness in Chord objects: extensions contributed through a Chord registry, and a follower that moves to the next Harness when one closes |
@@ -1128,6 +1180,8 @@ node --conditions=source --experimental-strip-types test/examples/13-chat.ts
 | [44-approval-gate](test/examples/44-approval-gate.ts) | A `beforeTool` approval gate keyed by the arguments with a memoized deadline, a second gate asked on every wake, denial and expiry |
 | [45-review-on-yield](test/examples/45-review-on-yield.ts) | An `onYield` review task whose `{ continue }` sends the agent back, and a queued user message winning over it |
 | [46-after-tools-terminate](test/examples/46-after-tools-terminate.ts) | An `afterTools` task asking a person whether to go on: a steer, then `{ terminate: true }` |
+| [47-fit-images](test/examples/47-fit-images.ts) | Images fitted to the model's limits before they are stored: an attached photo with `fitImage`, a tool's screenshot with the `fit-images` extension |
+| [48-run-ends](test/examples/48-run-ends.ts) | An `onRunEnd` hook seeing every run end: an answer, a model error, an abort, and a queued follow-up's run after the first |
 | [00](test/examples/00-conversation.ts)–[12](test/examples/12-recovery.ts) | The layers underneath: sessions, documents, forks, watches, the Harness, agent configuration, reload, extension state, tasks, recovery |
 
 Examples that call OpenAI need `OPENAI_API_KEY`; most use the faux provider otherwise.

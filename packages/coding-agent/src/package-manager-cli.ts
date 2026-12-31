@@ -6,9 +6,10 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { ModelsError } from "@earendil-works/pi-ai";
 import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
 import chalk from "chalk";
@@ -67,17 +68,27 @@ function getActiveManagedInstallRoot(): string | undefined {
 	if (getCwdRelativePath(canonicalizePath(getPackageDir()), releasesDir) === undefined) return undefined;
 
 	const markerPath = join(managedRoot, MANAGED_INSTALL_MARKER);
+	let marker: { kind?: unknown; layout?: unknown; schemaVersion?: unknown; entrypoint?: { path?: unknown } };
 	try {
-		const marker = JSON.parse(stripBom(readFileSync(markerPath, "utf8"))) as {
-			kind?: unknown;
-			layout?: unknown;
-			schemaVersion?: unknown;
-		};
+		marker = JSON.parse(stripBom(readFileSync(markerPath, "utf8")));
 		if (marker.kind !== "pi-managed-install" || marker.schemaVersion !== 1 || marker.layout !== "releases-v1") {
 			throw new Error();
 		}
 	} catch {
 		throw new Error(`Managed install marker is missing or invalid: ${markerPath}`);
+	}
+
+	// install.ps1 records a Windows entrypoint (C:\...\pi.cmd). WSL can run that install
+	// through its sh launcher on Linux Node, where an update would rebuild it with Linux npm.
+	const entrypointPath = marker.entrypoint?.path;
+	if (
+		process.platform !== "win32" &&
+		typeof entrypointPath === "string" &&
+		/^(?:[A-Za-z]:\\|\\\\)/.test(entrypointPath)
+	) {
+		throw new Error(
+			`This is the Windows installation of ${APP_NAME}, run from WSL. Running the Windows installation from WSL is unsupported, so it cannot update itself here. Update it from Windows, or install ${APP_NAME} in WSL.`,
+		);
 	}
 
 	return managedRoot;
@@ -108,6 +119,19 @@ async function runManagedNpmCi(stageDir: string): Promise<void> {
 	if (code !== 0) throw new Error(`npm ${args.join(" ")} exited with code ${code ?? "unknown"}`);
 }
 
+/**
+ * Environment for the managed release smoke test, with the Node.js running this update
+ * first on PATH. On Windows the managed launcher runs Pi on the installer's standalone
+ * Node without changing PATH, so the release's `node_modules/.bin` shim may otherwise
+ * run an older system Node that cannot load the new release.
+ */
+function getManagedReleaseVerifyEnv(): NodeJS.ProcessEnv {
+	const nodeDir = dirname(process.execPath);
+	const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+	const currentPath = process.env[pathKey] ?? "";
+	return { ...process.env, [pathKey]: [nodeDir, currentPath].filter(Boolean).join(delimiter) };
+}
+
 function verifyManagedRelease(releaseDir: string, expectedVersion: string): void {
 	const binPath = join(
 		releaseDir,
@@ -118,6 +142,7 @@ function verifyManagedRelease(releaseDir: string, expectedVersion: string): void
 	const result = spawnProcessSync(binPath, ["--version"], {
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
+		env: getManagedReleaseVerifyEnv(),
 	});
 	if (result.error || result.status !== 0) {
 		const reason = result.error?.message || result.stderr.trim() || `exit code ${result.status ?? "unknown"}`;
@@ -796,6 +821,76 @@ function readVersionOnPath(): string | undefined {
 	return result.status === 0 ? result.stdout.trim() || undefined : undefined;
 }
 
+/**
+ * Installed launcher (the package's `bin` entry) of the package `packageName` installed next to
+ * this one, or undefined when its package.json has none.
+ */
+function getInstalledLauncherPath(packageName: string): string | undefined {
+	const currentPackageDir = getPackageDir();
+	// Both packages live under the same node_modules root; scoped names add one directory level.
+	const nodeModulesRoot = resolve(currentPackageDir, ...PACKAGE_NAME.split("/").map(() => ".."));
+	const packageDir =
+		packageName === PACKAGE_NAME ? currentPackageDir : join(nodeModulesRoot, ...packageName.split("/"));
+	// package.json is file input: validate the bin field's shape.
+	const packageJson: { bin?: unknown } = JSON.parse(stripBom(readFileSync(join(packageDir, "package.json"), "utf8")));
+	const bin = packageJson.bin;
+	const relativePath =
+		typeof bin === "string"
+			? bin
+			: bin && typeof bin === "object"
+				? (bin as Record<string, unknown>)[APP_NAME]
+				: undefined;
+	return typeof relativePath === "string" ? join(packageDir, relativePath) : undefined;
+}
+
+/**
+ * The launcher's shebang when the user changed it to run pi on Bun (`#!/usr/bin/env bun`).
+ * A Bun global install keeps the published `#!/usr/bin/env node`, so such users edit it, and
+ * `bun install -g` replaces the file on every update.
+ */
+function readBunLauncherShebang(): string | undefined {
+	try {
+		const launcherPath = getInstalledLauncherPath(PACKAGE_NAME);
+		if (!launcherPath) return undefined;
+		const firstLine = readFileSync(launcherPath, "utf8").split("\n", 1)[0].replace(/\r$/, "");
+		return /^#!.*[/\s]bun(?:\s|$)/.test(firstLine) ? firstLine : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Put `shebang` back as the first line of the freshly installed launcher of `packageName`. */
+function restoreLauncherShebang(packageName: string, shebang: string): void {
+	let launcherPath: string | undefined;
+	try {
+		launcherPath = getInstalledLauncherPath(packageName);
+		if (!launcherPath) return;
+		const content = readFileSync(launcherPath, "utf8");
+		if (!content.startsWith("#!")) return;
+		const newlineIndex = content.indexOf("\n");
+		const firstLine = (newlineIndex === -1 ? content : content.slice(0, newlineIndex)).replace(/\r$/, "");
+		if (firstLine === shebang) return;
+		const rest = newlineIndex === -1 ? "\n" : content.slice(newlineIndex);
+		// Bun links installed files from its cache (hardlinks on Linux), so writing in place would
+		// change the cached copy too. Write a new file and rename it over the launcher instead.
+		const temporaryPath = `${launcherPath}.tmp.${process.pid}-${Date.now()}`;
+		try {
+			writeFileSync(temporaryPath, `${shebang}${rest}`, { mode: statSync(launcherPath).mode & 0o7777 });
+			renameSync(temporaryPath, launcherPath);
+		} finally {
+			rmSync(temporaryPath, { force: true });
+		}
+		console.log(chalk.dim(`Kept ${shebang} in ${launcherPath}`));
+	} catch (error: unknown) {
+		const message = error instanceof Error ? error.message : String(error);
+		console.error(
+			chalk.yellow(
+				`Warning: could not restore ${shebang} in ${launcherPath ?? `the ${packageName} launcher`}: ${message}`,
+			),
+		);
+	}
+}
+
 function prepareWindowsNpmSelfUpdate(): void {
 	if (process.platform !== "win32") {
 		return;
@@ -1206,6 +1301,7 @@ export async function handlePackageCommand(
 					if (selfUpdatePlan.note) {
 						printSelfUpdateNote(selfUpdatePlan.note);
 					}
+					const bunLauncherShebang = installMethod === "bun" ? readBunLauncherShebang() : undefined;
 					try {
 						if (installMethod === "npm") {
 							prepareWindowsNpmSelfUpdate();
@@ -1220,6 +1316,9 @@ export async function handlePackageCommand(
 						printSelfUpdateFallback(selfUpdateCommand);
 						process.exitCode = 1;
 						return true;
+					}
+					if (bunLauncherShebang) {
+						restoreLauncherShebang(selfUpdatePlan.packageName, bunLauncherShebang);
 					}
 					console.log(chalk.green(`Updated ${APP_NAME} from ${VERSION} to ${selfUpdatePlan.version}`));
 					// The pi.dev installer migrates global npm installs to a managed install

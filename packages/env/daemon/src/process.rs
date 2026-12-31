@@ -4,16 +4,15 @@
 
 use crate::errors::Failure;
 use crate::exec::{
-    Control, Ending, Groups, Launch, Message, kill_group, running, spawn, spawn_reader,
-    start_waiter,
+    Control, Ending, Groups, Message, register, running, spawn_reader, start_waiter,
 };
 use crate::frame::{EVENT, Frame};
-use crate::output::Output;
-use crate::sys;
+use crate::output::{Gate, Output};
+use crate::sys::{self, Child, Launch};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -103,58 +102,43 @@ pub fn run(
         env: &request.env,
         inherit_env: request.inherit_env,
     };
-    let mut child = spawn(&program, &request.argv[1..], &launch, Stdio::piped())
+    let (mut child, group) = sys::spawn(&program, &request.argv[1..], &launch, sys::Input::Pipe)
         .map_err(|error| Failure::new("spawn_error", error.to_string()))?;
     let pid = child.id();
-    groups.lock().unwrap().insert(pid);
+    // What the program starts in its group dies when it exits (the waiter ends it): a wrapper such as `npx` that exits
+    // does not leave the server it started running, out of reach of `close()` and of a lost connection.
+    let registered = register(groups, group);
     let stop = Arc::new(AtomicBool::new(false));
     // A thread that cannot start (a task limit) fails the request; the started program is killed and reaped. Threads
     // already running see `stop` within 100 ms.
     let abandon = |mut child: Child, error: std::io::Error| {
         stop.store(true, Ordering::SeqCst);
-        kill_group(pid);
-        // On Windows the group kill spawns taskkill, which can fail under the same limit; kill the child directly.
-        let _ = child.kill();
+        registered.end(groups);
         let _ = child.wait();
-        groups.lock().unwrap().remove(&pid);
         Failure::new("spawn_error", error.to_string())
     };
-    // What the program starts in its group dies when it exits: a wrapper such as `npx` that exits does not leave the
-    // server it started running, out of reach of `close()` and of a lost connection.
-    let group = match sys::group(&child) {
-        Ok(group) => group,
-        Err(error) => return Err(abandon(child, error)),
-    };
     // Like a full pipe: a program that writes faster than the link waits.
+    let gate = Gate::new(output);
     let stdout = child.stdout.take().unwrap();
-    if let Err(error) = spawn_reader(
-        0,
-        stdout,
-        sender.clone(),
-        stop.clone(),
-        Some(output.clone()),
-    ) {
+    if let Err(error) = spawn_reader(0, stdout, sender.clone(), stop.clone(), Some(gate.clone())) {
         return Err(abandon(child, error));
     }
     let stderr = child.stderr.take().unwrap();
-    if let Err(error) = spawn_reader(
-        1,
-        stderr,
-        sender.clone(),
-        stop.clone(),
-        Some(output.clone()),
-    ) {
+    if let Err(error) = spawn_reader(1, stderr, sender.clone(), stop.clone(), Some(gate.clone())) {
         return Err(abandon(child, error));
     }
     let (input, inputs) = mpsc::channel::<Input>();
-    let mut stdin = child.stdin.take().unwrap();
+    let mut stdin = match sys::PipeWriter::new(child.stdin.take().unwrap()) {
+        Ok(stdin) => stdin,
+        Err(error) => return Err(abandon(child, error)),
+    };
     let started = {
         let stop = stop.clone();
         thread::Builder::new().spawn(move || {
             for input in inputs {
                 match input {
                     Input::Data(bytes) => {
-                        if !sys::write_pipe(&mut stdin, &bytes, &stop) {
+                        if !stdin.write_all(&bytes, &stop) {
                             return;
                         }
                     }
@@ -170,8 +154,8 @@ pub fn run(
     if let Err((child, error)) = start_waiter(
         child,
         Some(Ending {
-            group,
             groups: groups.clone(),
+            registered,
         }),
         sender.clone(),
     ) {
@@ -198,11 +182,8 @@ pub fn run(
     let kill = |killed: &mut bool| {
         if !*killed {
             *killed = true;
-            // Only while the program is in `groups`: the waiter removes it under this lock before reaping it.
-            let groups = groups.lock().unwrap();
-            if groups.contains(&pid) {
-                kill_group(pid);
-            }
+            // Only while its registration stands: the waiter forgets it under the lock before reaping it.
+            registered.kill(groups);
         }
     };
     if control.killed.load(Ordering::SeqCst) {
@@ -215,11 +196,16 @@ pub fn run(
         let wait = match idle_until {
             Some(idle) => {
                 let now = Instant::now();
-                if now >= idle {
+                if now < idle {
+                    idle - now
+                } else if gate.held() {
+                    // Silence while the link holds a reader up is not the end of the output: the pipe may hold more.
+                    idle_until = Some(now + EXIT_STDIO_GRACE);
+                    EXIT_STDIO_GRACE
+                } else {
                     // A descendant may hold the pipes open after the program exited; stop waiting for it.
                     break;
                 }
-                idle - now
             }
             None => Duration::from_secs(3600),
         };
@@ -262,7 +248,7 @@ pub fn run(
     // drops its input channel, which ends a writer waiting for input.
     stop.store(true, Ordering::SeqCst);
     processes.lock().unwrap().remove(&id);
-    groups.lock().unwrap().remove(&pid);
+    registered.forget(groups);
     if aborted {
         return Err(Failure::new("aborted", "aborted"));
     }

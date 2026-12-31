@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT as context } from "../../src/context/index.ts";
 import { bool, int, local, method, obj } from "../../src/contracts/index.ts";
-import { defineState } from "../../src/documents/index.ts";
+import { defineDocument } from "../../src/documents/index.ts";
 import { createHost, defineFacet, type HostError } from "../../src/host/index.ts";
 import type { ChordHost } from "../../src/host/internal.ts";
 import { ChordObject } from "../../src/host/object.ts";
+import { watchStore } from "../../src/react/stores.ts";
 import {
 	defineRegistry,
 	keyedEntries,
@@ -12,9 +13,10 @@ import {
 	type RegistryTable,
 	type TableItem,
 } from "../../src/registries/index.ts";
-import type { Writable } from "../../src/state/index.ts";
+import { constant, type Writable } from "../../src/state/index.ts";
 import type { NativeWatchCall } from "../../src/watch.ts";
 import {
+	changesOf,
 	delivered,
 	expectCollected,
 	failures,
@@ -22,6 +24,7 @@ import {
 	instancesOf,
 	loadedPlugins,
 	metered,
+	settledHeap,
 	storeRestartable,
 } from "../support.ts";
 
@@ -161,14 +164,14 @@ describe("compose", () => {
 	it("is lazy: a change marks the table, a read composes it once; no compose for an unchanged table", async () => {
 		const { telemetry, counts } = await metered();
 		const Flags = defineRegistry<boolean, number>("app.flags", { version: 1 });
-		const Doc = defineState("app.flag", { schema: obj({ n: int() }), version: 1, initial: () => ({ n: 1 }) });
+		const Doc = defineDocument("app.flag", { schema: obj({ n: int() }), version: 1, initial: () => ({ n: 1 }) });
 		const Flagger = local("app.flagger", { version: 1, params: {}, members: { set: method(int()) } });
 		const { host } = await loadedPlugins(
 			{
 				"@app/flags": (host) => {
 					host.serve(Flags, { compose: (table) => table.filter(({ value }) => value).length });
 					host.serve(Flagger, (_, self) => {
-						const doc = self.state(Doc);
+						const doc = self.document(Doc);
 						self.contribute(
 							Flags,
 							self.derive([doc], ([d]) => d.n > 0),
@@ -208,7 +211,7 @@ describe("compose", () => {
 
 	it("composes a watched registry in the batch of the commit that changed a contribution, once per batch", async () => {
 		const { telemetry, counts } = await metered();
-		const Doc = defineState("app.names", {
+		const Doc = defineDocument("app.names", {
 			schema: obj({ a: int(), b: int() }),
 			version: 1,
 			initial: () => ({ a: 0, b: 0 }),
@@ -220,7 +223,7 @@ describe("compose", () => {
 				"@app/sum": (host) => {
 					host.serve(Sum, { compose: (table) => table.reduce((n, { value }) => n + value.a + value.b, 0) });
 					host.serve(Two, (_, self) => {
-						const doc = self.state(Doc);
+						const doc = self.document(Doc);
 						self.contribute(Sum, doc);
 						return {
 							sum: self.derive([self.registry(Sum)], ([n]) => n),
@@ -340,14 +343,14 @@ describe("compose", () => {
 
 describe("contributions", () => {
 	it("a watchable contribution that fails is left out and reported once, and is back once it heals", async () => {
-		const Doc = defineState("app.n", { schema: obj({ n: int() }), version: 1, initial: () => ({ n: 1 }) });
+		const Doc = defineDocument("app.n", { schema: obj({ n: int() }), version: 1, initial: () => ({ n: 1 }) });
 		const Failing = local("app.failing", { version: 1, params: {}, members: { set: method(int()) } });
 		const { host, errors } = await loadedPlugins({
 			"@app/names": (host, self) => {
 				host.serve(Names, { compose: listed });
 				self.contribute(Names, "facet");
 				host.serve(Failing, (_, self) => {
-					const doc = self.state(Doc);
+					const doc = self.document(Doc);
 					self.contribute(
 						Names,
 						self.derive([doc], ([d]) => {
@@ -640,8 +643,9 @@ describe("contributions", () => {
 		await retry();
 		expect(names.value).toEqual(["@test/app:app.store=attempt 2"]);
 		await host.close(context);
-		// Closed: nothing composes any more; a value a reader keeps reads the last composition.
-		expect(names.value).toEqual(["@test/app:app.store=attempt 2"]);
+		// Closed: nothing composes any more. The object ended before the registries closed, so its entry and the
+		// composition built from it are gone: a value a reader keeps says the host closed.
+		expect(() => names.value).toThrow("registry app.names: closed");
 	});
 });
 
@@ -672,7 +676,11 @@ describe("the last good composition (decision 5)", () => {
 
 describe("the table's memory", () => {
 	it("keeps nothing of a closed host: records, tables and followed contributions go with it", async () => {
-		const Doc = defineState("app.kept", { schema: obj({ on: bool() }), version: 1, initial: () => ({ on: true }) });
+		const Doc = defineDocument("app.kept", {
+			schema: obj({ on: bool() }),
+			version: 1,
+			initial: () => ({ on: true }),
+		});
 		const Kept = local("app.kept", { version: 1, params: {}, members: {} });
 		const refs = await (async () => {
 			const { host } = await loadedPlugins({
@@ -681,7 +689,7 @@ describe("the table's memory", () => {
 					host.serve(Kept, (_, self) => {
 						self.contribute(
 							Names,
-							self.derive([self.state(Doc)], ([d]) => `${d.on}`),
+							self.derive([self.document(Doc)], ([d]) => `${d.on}`),
 						);
 						return {};
 					});
@@ -813,6 +821,649 @@ describe('registry_undeclared (decision "Mistakes that wait are reported at once
 		await host.load([contributing("a"), serving], context);
 		await host.reload([serving], context);
 		expect(undeclared(errors)).toEqual([]);
+		await host.close(context);
+	});
+});
+
+/** A registry whose value is its contributions summed with its provider's bonus (ERNDL-1191, round 4 probes). */
+const Sum = defineRegistry<number, number>("app.sum", { version: 1 });
+const SumReader = local("app.reader", { version: 1, params: {}, members: { doubled: int() } });
+
+const provider = (bonus: number) => ({
+	name: "@test/provider",
+	facet: defineFacet((h) =>
+		h.serve(Sum, { compose: (table) => table.reduce((sum, entry) => sum + entry.value, bonus) }),
+	),
+});
+/** One giver type per value (each plugin serves its own): a host-lifetime object contributing `value`. */
+const GIVERS = {
+	1: local("app.giver1", { version: 1, params: {}, members: {} }),
+	5: local("app.giver5", { version: 1, params: {}, members: {} }),
+} as const;
+const giver = (value: 1 | 5) => ({
+	name: `@test/giver${value}`,
+	facet: defineFacet((h) =>
+		h.serve(GIVERS[value], (_, self) => {
+			self.contribute(Sum, constant(value));
+			return {};
+		}),
+	),
+});
+
+/** A derive of the reader nobody holds or watches: read lazily. */
+let lazy: { value: number } | undefined;
+
+const reader = {
+	name: "@test/reader",
+	facet: defineFacet((h) =>
+		h.serve(SumReader, (_, self) => {
+			const sum = self.registry(Sum);
+			lazy = self.derive([sum], ([value]) => value * 3) as { value: number };
+			return { doubled: self.derive([sum], ([value]) => value * 2) };
+		}),
+	),
+};
+
+/** What reading the derive gives: its value, or its failure's message. */
+const read = (ref: { doubled: { value: number } }): number | string => {
+	try {
+		return ref.doubled.value;
+	} catch (error) {
+		return (error as Error).message;
+	}
+};
+
+// Fable and Opus, round 4 of ERNDL-1191: a provider coming, going or changing its version marks every reader.
+describe("a provider served again", () => {
+	it("a derive over it computes again when a provider serves it again", async () => {
+		const host = createHost({ onError() {} });
+		try {
+			// No contributions: the provider's coming and going is the only change of the registry.
+			await host.load([provider(1), reader], context);
+			const ref = await host.get(SumReader, {}, context);
+			const calls = changesOf(await ref.doubled.watch(context));
+			await host.reload([reader], context);
+			await delivered();
+			await host.reload([provider(100), reader], context);
+			await delivered();
+			// Watched, never read by the test: only a mark from the registry makes it compute again.
+			expect(calls.map((call) => (call.kind === "value" ? call.value : "failed"))).toEqual(["failed", 200]);
+		} finally {
+			await host.close(context);
+		}
+	});
+
+	it("hides no change made while none served it: contributions that came and went are composed", async () => {
+		const host = createHost({ onError() {} });
+		try {
+			await host.load([provider(0), giver(1), reader], context);
+			const ref = await host.get(SumReader, {}, context);
+			const registry = await host.registry(Sum, context);
+			await host.reload([giver(1), reader], context);
+			await delivered();
+			// Read while none serves it, then the table changes twice, read in between.
+			expect(() => registry.value).toThrow("no plugin serves");
+			await host.reload([giver(1), giver(5), reader], context);
+			await delivered();
+			expect(() => registry.value).toThrow("no plugin serves");
+			await host.reload([giver(5), reader], context);
+			await delivered();
+			await host.reload([provider(10), giver(5), reader], context);
+			await delivered();
+			expect([registry.value, read(ref)]).toEqual([15, 30]);
+			// And a change after it is served again still reaches the readers.
+			await host.reload([provider(10), giver(5), giver(1), reader], context);
+			await delivered();
+			expect([registry.value, read(ref)]).toEqual([16, 32]);
+		} finally {
+			await host.close(context);
+		}
+	});
+
+	it("a derive nobody holds computes again too", async () => {
+		const host = createHost({ onError() {} });
+		try {
+			await host.load([provider(0), giver(1), reader], context);
+			await host.get(SumReader, {}, context);
+			expect(lazy!.value).toBe(3);
+			await host.reload([giver(1), reader], context);
+			await delivered();
+			expect(() => lazy!.value).toThrow("no plugin serves");
+			await host.reload([provider(100), giver(1), reader], context);
+			await delivered();
+			expect(lazy!.value).toBe(303);
+		} finally {
+			await host.close(context);
+		}
+	});
+
+	it("a provider leaving and served again marks the value's dependents each time, read meanwhile or not", async () => {
+		const host = createHost({ onError() {} });
+		try {
+			// No contributions: the provider's coming and going is the only change of the registry.
+			await host.load([provider(7), reader], context);
+			const source = (host as unknown as ChordHost).registryRecord(Sum.name).value(Sum.version);
+			let marks = 0;
+			const dependent = { invalidate: () => void marks++, sourceRetired() {} };
+			source.dependents.add(dependent);
+			expect(source.value).toBe(7);
+			await host.reload([reader], context);
+			expect(marks).toBe(1);
+			// The dependent reads it while none serves it.
+			expect(() => source.value).toThrow("no plugin serves");
+			await host.reload([provider(100), reader], context);
+			expect([marks, source.value]).toEqual([2, 100]);
+			source.dependents.delete(dependent);
+		} finally {
+			await host.close(context);
+		}
+	});
+	// Opus, round 4 of ERNDL-1191: a change of a contribution while no provider served it, read in between or not.
+	it.each([false, true])(
+		"a derive shows a change made while no provider served it (read meanwhile: %s)",
+		async (readMeanwhile) => {
+			const host = createHost({ onError() {} });
+			try {
+				let setValue = (_n: number) => {};
+				const changing = defineFacet((h) =>
+					h.serve(GIVERS[1], (_, self) => {
+						const value = self.writable(1);
+						self.contribute(Sum, value);
+						setValue = (n) => value.set(n);
+						return {};
+					}),
+				);
+				const giving = { name: "@test/giver1", facet: changing };
+				await host.load([provider(0), giving, reader], context);
+				const ref = await host.get(SumReader, {}, context);
+				await host.reload([giving, reader], context);
+				await delivered();
+				if (readMeanwhile) expect(() => ref.doubled.value).toThrow("no plugin serves");
+				setValue(2);
+				await delivered();
+				await host.reload([provider(0), giving, reader], context);
+				await delivered();
+				expect(ref.doubled.value).toBe(4);
+			} finally {
+				await host.close(context);
+			}
+		},
+	);
+
+	// Astra, round 4 of ERNDL-1191: a reader's version not served, its table changed meanwhile, then served again.
+	it("a reader of a version that comes back is marked, its table changed while it was not served", async () => {
+		const host = createHost({ onError() {} });
+		try {
+			const Sum2 = defineRegistry<number, string>(Sum.name, { version: 2 });
+			const v2 = { name: "@test/provider", facet: defineFacet((h) => h.serve(Sum2, { compose: () => "v2" })) };
+			await host.load([provider(0), giver(1), reader], context);
+			const ref = await host.get(SumReader, {}, context);
+			const calls = changesOf(await ref.doubled.watch(context));
+			await host.reload([v2, giver(1), reader], context);
+			await delivered();
+			await host.reload([v2, giver(1), giver(5), reader], context);
+			await delivered();
+			await host.reload([provider(0), giver(1), giver(5), reader], context);
+			await delivered();
+			expect([read(ref), calls.at(-1)?.kind === "value" ? calls.at(-1) : undefined]).toMatchObject([
+				12,
+				{ value: 12 },
+			]);
+		} finally {
+			await host.close(context);
+		}
+	});
+});
+
+// Astra, round 5 of ERNDL-1191: a version switch whose first compose threw handed out the old version's value.
+describe("a provider of another version", () => {
+	it("a version-2 reader cannot be handed a last good v1 composition that has the wrong shape", async () => {
+		const v1 = defineRegistry<number, number>("app.switch", { version: 1 });
+		const v2 = defineRegistry<number, string>("app.switch", { version: 2 });
+		const host = createHost({ onError() {} }),
+			name = "@test/provider";
+		const first = { name, facet: defineFacet((h) => h.serve(v1, { compose: () => 42 })) };
+		const failed = {
+			name,
+			facet: defineFacet((h) =>
+				h.serve(v2, {
+					compose: () => {
+						throw new Error("no version-2 value yet");
+					},
+				}),
+			),
+		};
+		const healthy = { name, facet: defineFacet((h) => h.serve(v2, { compose: () => "ready" })) };
+		try {
+			await host.load([first], context);
+			expect((await host.registry(v1, context)).value).toBe(42);
+			await host.reload([failed], context);
+			// First compose for the new version failed; no fallback value was produced at that version.
+			await expect(
+				host.registry(v2, context, { readyTimeout: 10 }).then((registry) => registry.value),
+			).rejects.toThrow("no version-2 value yet");
+			await host.reload([healthy], context);
+			expect((await host.registry(v2, context)).value).toBe("ready");
+		} finally {
+			await host.close(context);
+		}
+	});
+});
+
+// Astra, round 6 of ERNDL-1191; changed by the hot-swap fix: a newly installed provider retires the old one's
+// composition at any version, so its first failure has no fallback to retired code.
+describe("a provider of the same version", () => {
+	it("keeps no composition of the code it replaced: a first failing compose of the new code fails its readers", async () => {
+		const R = defineRegistry<number, () => string>("app.keep", { version: 1 }),
+			name = "@test/keep";
+		const host = createHost({ onError() {} });
+		try {
+			const ref = await (async () => {
+				const token = { text: "first" };
+				const facet = defineFacet((h) => h.serve(R, { compose: () => () => token.text }));
+				await host.load([{ name, facet }], context);
+				return new WeakRef(token);
+			})();
+			const current = await host.registry(R, context);
+			expect(current.value()).toBe("first");
+			await host.reload(
+				[
+					{
+						name,
+						facet: defineFacet((h) =>
+							h.serve(R, {
+								compose: () => {
+									throw new Error("failed on same version");
+								},
+							}),
+						),
+					},
+				],
+				context,
+			);
+			expect(() => current.value).toThrow("failed on same version");
+			expect(host.usableRegistry(R)).toBeUndefined();
+			await expectCollected(ref);
+		} finally {
+			await host.close(context);
+		}
+	});
+});
+
+/** A registry of functions: its composition calls each entry, so a composition keeps its contributors' code. */
+const Fns = defineRegistry<() => number, readonly (() => number)[]>("app.fns", { version: 1 });
+
+/** Serves `Fns`; its compose throws once an entry gives a negative number. */
+const fnsProvider = {
+	name: "@test/fns",
+	facet: defineFacet((h) =>
+		h.serve(Fns, {
+			compose: (table) => {
+				const fns = table.map(({ value }) => value);
+				if (fns.some((fn) => fn() < 0)) throw new Error("negative");
+				return fns;
+			},
+		}),
+	),
+};
+
+/**
+ * One generation of plugin `@test/source` contributing a function of a token of its own, and a weak reference to
+ * that token: it is collected once nothing keeps the generation's code. Made apart, so the caller keeps no facet.
+ */
+function generation(n: number) {
+	const token = { n };
+	const facet = defineFacet((_h, self) => self.contribute(Fns, () => token.n));
+	return { ref: new WeakRef(token), plugin: { name: "@test/source", facet } };
+}
+
+/** Loads `plugins` and generation 0 of `@test/source` on `host`, returning only the weak reference to its token. */
+async function loadedGeneration(
+	host: ReturnType<typeof createHost>,
+	plugins: readonly { name: string; facet: ReturnType<typeof defineFacet> }[],
+): Promise<WeakRef<object>> {
+	const { ref, plugin } = generation(0);
+	const report = await host.load([...plugins, plugin], context);
+	expect(report.failed).toEqual([]);
+	return ref;
+}
+
+/** Reloads `plugins` with generation `n` of `@test/source`, keeping nothing of it. */
+async function reloadedGeneration(
+	host: ReturnType<typeof createHost>,
+	plugins: readonly { name: string; facet: ReturnType<typeof defineFacet> }[],
+	n: number,
+): Promise<void> {
+	const report = await host.reload([...plugins, generation(n).plugin], context);
+	expect(report.failed).toEqual([]);
+}
+
+// Hot swap: what a registry derived from a contribution or its provider goes in the batch where that input leaves, so
+// a reloaded plugin's code is collected though nobody reads the registry again (decision "Registries drop what a
+// reload retired").
+describe("retirement", () => {
+	it("drops the table and composition built from a contribution that left, unread", async () => {
+		const host = createHost({ onError() {} });
+		const ref = await loadedGeneration(host, [fnsProvider]);
+		expect((await host.registry(Fns, context)).value.map((fn) => fn())).toEqual([0]);
+		await reloadedGeneration(host, [fnsProvider], 1);
+		await expectCollected(ref);
+		expect((await host.registry(Fns, context)).value.map((fn) => fn())).toEqual([1]);
+		await host.close(context);
+	});
+
+	it("has no fallback to a retired composition: the new table's compose throwing fails its readers, its failure kept as text", async () => {
+		const errors: HostError[] = [];
+		const host = createHost({ onError: (error) => errors.push(error) });
+		const ref = await loadedGeneration(host, [fnsProvider]);
+		const fns = await host.registry(Fns, context);
+		const calls: string[] = [];
+		// The watch keeps the value it was given, as its contract says: it is dropped with the watch.
+		await (async () => {
+			const watch = await fns.watch(context);
+			watch.start(async (call) => void calls.push(call.kind));
+			await reloadedGeneration(host, [fnsProvider], -1);
+			await delivered();
+			await watch.stop();
+		})();
+		expect(() => fns.value).toThrow("negative");
+		// The loss reached the watch (design §11).
+		expect(calls).toEqual(["failed"]);
+		await expectCollected(ref);
+		expect(kinds(errors)).toEqual(["registry_failed"]);
+		await host.close(context);
+	});
+
+	it("keeps the value and a kept last good one when a contribution left out of the table leaves: nothing composes", async () => {
+		const { telemetry, counts } = await metered();
+		const Newer = defineRegistry<() => number, unknown>(Fns.name, { version: 2 });
+		const refused = { name: "@test/newer", facet: defineFacet((_h, self) => self.contribute(Newer, () => 9)) };
+		const setting = {
+			name: "@test/setter",
+			facet: defineFacet(
+				setter(
+					Fns,
+					() => 1,
+					(n) => () => n,
+				),
+			),
+		};
+		const host = createHost({ onError() {}, telemetry });
+		await host.load([fnsProvider, refused, setting], context);
+		const fns = await host.registry(Fns, context);
+		const good = fns.value;
+		await (await host.get(Setter, {}, context)).set(-1, context);
+		// `compose` throws now: the last good composition stays.
+		expect(fns.value).toBe(good);
+		const composes = counts()["chord.registry.composes"]!;
+		await host.reload([fnsProvider, setting], context);
+		expect(fns.value).toBe(good);
+		expect(counts()["chord.registry.composes"]).toBe(composes);
+		await host.close(context);
+	});
+
+	it("drops what another registry built from a retired composition, transitively, unread (B built from A)", async () => {
+		const Sink = defineRegistry<readonly (() => number)[], readonly (() => number)[]>("app.sink", { version: 1 });
+		const Bridge = local("app.bridge", { version: 1, params: {}, members: {} });
+		for (const broken of [false, true]) {
+			const bridge = {
+				name: "@test/bridge",
+				facet: defineFacet((h) => {
+					h.serve(Sink, {
+						compose: (table) => {
+							const fns = table.flatMap(({ value }) => value);
+							if (broken && fns.some((fn) => fn() === 1)) throw new Error("sink broke");
+							return fns;
+						},
+					});
+					h.serve(Bridge, (_, self) => {
+						self.contribute(Sink, self.registry(Fns));
+						return {};
+					});
+				}),
+			};
+			const host = createHost({ onError() {} });
+			const ref = await loadedGeneration(host, [fnsProvider, bridge]);
+			expect((await host.registry(Sink, context)).value.map((fn) => fn())).toEqual([0]);
+			await reloadedGeneration(host, [fnsProvider, bridge], 1);
+			// Neither registry read since: the sink's table, entry and composition held generation 0's function.
+			await expectCollected(ref);
+			// The sink composes generation 1; broken, it has no fallback to what it built from generation 0.
+			if (broken) expect(host.usableRegistry(Sink)).toBeUndefined();
+			else expect(host.usableRegistry(Sink)?.value.map((fn) => fn())).toEqual([1]);
+			await host.close(context);
+		}
+	});
+
+	it("ends its walk in a ring of registries, dropping what the ring built from the retired code", async () => {
+		const A = defineRegistry<unknown, readonly unknown[]>(Fns.name, { version: 1 });
+		const B = defineRegistry<unknown, readonly unknown[]>("app.ring-back", { version: 1 });
+		const ToA = local("app.ring-to-a", { version: 1, params: {}, members: {} });
+		const ToB = local("app.ring-to-b", { version: 1, params: {}, members: {} });
+		const ring = {
+			name: "@test/fns",
+			facet: defineFacet((h) => {
+				h.serve(A, { compose: (table) => table.map(({ value }) => value) });
+				h.serve(B, { compose: (table) => table.map(({ value }) => value) });
+				h.serve(ToA, (_, self) => {
+					self.contribute(A, self.registry(B));
+					return {};
+				});
+				h.serve(ToB, (_, self) => {
+					self.contribute(B, self.registry(A));
+					return {};
+				});
+			}),
+		};
+		const host = createHost({ onError() {} });
+		const ref = await loadedGeneration(host, [ring]);
+		// B holds A's composition, which holds generation 0's function.
+		expect((await host.registry(B, context)).value).toHaveLength(1);
+		await reloadedGeneration(host, [ring], 1);
+		await expectCollected(ref);
+		expect((await host.registry(A, context)).value).toHaveLength(2);
+		await host.close(context);
+	});
+
+	it("keeps the old provider and its composition when the new provider's staging fails: it still serves", async () => {
+		const host = createHost({ onError() {} });
+		const ref = await (async () => {
+			const token = { n: 4 };
+			const provider = {
+				name: "@test/fns",
+				facet: defineFacet((h) => h.serve(Fns, { compose: () => [() => token.n] })),
+			};
+			await host.load([provider], context);
+			return new WeakRef(token);
+		})();
+		const fns = await host.registry(Fns, context);
+		const failing = {
+			name: "@test/fns",
+			facet: defineFacet(() => {
+				throw new Error("setup failed");
+			}),
+		};
+		const report = await host.reload([failing], context);
+		expect(report.failed.map(({ plugin }) => plugin)).toEqual(["@test/fns"]);
+		await settledHeap();
+		expect(ref.deref()).toBeDefined();
+		expect(fns.value.map((fn) => fn())).toEqual([4]);
+		await host.close(context);
+	});
+
+	it("drops a contribution's adaptation by the provider it replaced or removed, unread", async () => {
+		const Current = defineRegistry<() => number, readonly (() => number)[]>("app.adapting", { version: 2 });
+		const Old = defineRegistry<number, unknown>("app.adapting", { version: 1 });
+		const old = { name: "@test/old", facet: defineFacet((_h, self) => self.contribute(Old, 5)) };
+		for (const next of ["replaced", "removed"] as const) {
+			const host = createHost({ onError() {} });
+			const ref = await (async () => {
+				const token = { factor: 2 };
+				const provider = {
+					name: "@test/adapting",
+					facet: defineFacet((h) =>
+						h.serve(Current, {
+							compose: (table) => table.map(({ value }) => value),
+							accepts: { 1: { contribution: (n: number) => () => n * token.factor } },
+						}),
+					),
+				};
+				await host.load([provider, old], context);
+				return new WeakRef(token);
+			})();
+			expect((await host.registry(Current, context)).value.map((fn) => fn())).toEqual([10]);
+			const replacement = {
+				name: "@test/adapting",
+				facet: defineFacet((h) =>
+					h.serve(Current, {
+						compose: (table) => table.map(({ value }) => value),
+						accepts: { 1: { contribution: (n: number) => () => n } },
+					}),
+				),
+			};
+			await host.reload(next === "replaced" ? [replacement, old] : [old], context);
+			await expectCollected(ref);
+			await host.close(context);
+		}
+	});
+});
+
+// Astra, round 1 of the hot-swap slice: what a cached value was derived from is its provenance, not the registry's
+// current composition: a contribution left out of the latest table (its adapter throws) still retires the mapping and
+// the downstream entries made while it was in, when it leaves.
+describe("retirement by what a kept value was derived from", () => {
+	const Source = defineRegistry<(() => number) | null, unknown>("app.history", { version: 1 });
+	const Current = defineRegistry<(() => number) | null, readonly (() => number)[]>("app.history", { version: 2 });
+	const Sink = defineRegistry<readonly (() => number)[], (() => number) | undefined>("app.history-sink", {
+		version: 1,
+	});
+	const Omitter = local("app.omitter", { version: 1, params: {}, members: { omit: method() } });
+	const Bridge = local("app.history-bridge", { version: 1, params: {}, members: {} });
+	const lanes = [
+		"mapped",
+		"failed mapping",
+		"transitive",
+		"watched",
+		"watched, read meanwhile",
+		"transitive broken",
+	] as const;
+
+	it.each(lanes)(
+		"%s: the contribution's code is collected once it leaves, though the latest table left it out",
+		async (lane) => {
+			const transitive = lane.startsWith("transitive");
+			const provider = {
+				name: "@test/provider",
+				facet: defineFacet((h) => {
+					h.serve(Current, {
+						compose: (table) => table.map(({ value }) => value) as (() => number)[],
+						accepts: {
+							1: {
+								contribution: (fn: (() => number) | null) => {
+									if (fn === null) throw new Error("left out");
+									return fn;
+								},
+								value: (fns: readonly (() => number)[]) => {
+									if (fns.length === 0 || lane === "failed mapping") throw new Error("mapping failed");
+									return fns[0];
+								},
+							},
+						},
+					});
+					if (!transitive) return;
+					h.serve(Sink, {
+						compose: ([first]) => {
+							if (first === undefined || first.value.length === 0) {
+								if (lane === "transitive broken") throw new Error("no entries");
+								return undefined;
+							}
+							return first.value[0];
+						},
+					});
+					h.serve(Bridge, (_, self) => {
+						self.contribute(Sink, self.registry(Current));
+						return {};
+					});
+				}),
+			};
+			const host = createHost({ onError() {} });
+			const ref = await (async () => {
+				const token = { n: 42 };
+				const subject = {
+					name: "@test/subject",
+					facet: defineFacet((h) =>
+						h.serve(Omitter, (_, self) => {
+							const fn = self.writable<(() => number) | null>(() => token.n);
+							self.contribute(Source, fn);
+							return {
+								omit: async () => {
+									fn.set(null);
+									return null;
+								},
+							};
+						}),
+					),
+				};
+				expect((await host.load([provider, subject], context)).failed).toEqual([]);
+				return new WeakRef(token);
+			})();
+			const read = (): number | undefined => {
+				const fn = transitive ? host.usableRegistry(Sink)?.value : host.usableRegistry(Source)?.value;
+				return typeof fn === "function" ? fn() : undefined;
+			};
+			expect(read()).toBe(lane === "failed mapping" ? undefined : 42);
+			let changes = 0;
+			const stop = lane.startsWith("watched")
+				? watchStore(host.usableRegistry(Source)).subscribe(() => changes++)
+				: () => {};
+			// The contribution is left out now: version 2 composes without it, version 1's mapping of it stays its last good
+			// value (its contributor is live), the sink is not read again.
+			await (await host.get(Omitter, {}, context)).omit(context);
+			expect(host.usableRegistry(Current)?.value).toEqual([]);
+			await flushed();
+			// Read while its contributor is live: version 1 still gives the last good mapping of it.
+			if (lane === "watched, read meanwhile") expect(read()).toBe(42);
+			expect((await host.reload([provider], context)).failed).toEqual([]);
+			await expectCollected(ref);
+			expect(read()).toBeUndefined();
+			stop();
+			await host.close(context);
+		},
+	);
+
+	// The reverse (Astra, check-overdrop): a fallback that never used the leaving contribution stays.
+	it("keeps a last good mapping whose table did not use the contribution that left", async () => {
+		const V2 = defineRegistry<string, readonly string[]>("app.overdrop", { version: 2 });
+		const V1 = defineRegistry<string, string>("app.overdrop", { version: 1 });
+		const base = {
+			name: "@test/base",
+			facet: defineFacet((h, self) => {
+				h.serve(V2, {
+					compose: (table) => table.map(({ value }) => value),
+					accepts: {
+						1: {
+							value: (items: readonly string[]) => {
+								if (items.length > 1) throw new Error("need just one item");
+								return items[0];
+							},
+						},
+					},
+				});
+				self.contribute(V2, "safe");
+			}),
+		};
+		const extra = (n: number) => ({
+			name: "@test/extra",
+			facet: defineFacet((_h, self) => self.contribute(V2, `${n}`)),
+		});
+		const host = createHost({ onError() {} });
+		await host.load([base], context);
+		const old = await host.registry(V1, context);
+		expect(old.value).toBe("safe");
+		await host.reload([base, extra(1)], context);
+		expect(old.value).toBe("safe");
+		await host.reload([base, extra(2)], context);
+		expect(host.usableRegistry(V1)?.value).toBe("safe");
 		await host.close(context);
 	});
 });

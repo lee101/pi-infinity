@@ -24,12 +24,14 @@ import {
 	defineTask,
 	defineTool,
 	type EntryRecord,
+	GenerationTask,
 	type Harness,
 	type JsonObject,
 	LiveDoc,
 	type LiveState,
 	MemoryStorage,
 	ProviderDoc,
+	type RunEnd,
 	type SubmissionId,
 	type TaskId,
 	UsageDoc,
@@ -39,7 +41,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import { selectCut, serializeConversation } from "../src/harness/compaction.ts";
 import { orderToolResults } from "../src/harness/context.ts";
 import { openNodeSqliteStorage } from "../src/storage/sqlite/node.ts";
-import { allEntries, type ChatSetup, chatSetup, openChat, textOf, toolsNamed, waitFor } from "./chat-support.ts";
+import {
+	allEntries,
+	type ChatSetup,
+	chatSetup,
+	ON_STORE_STORAGE,
+	openChat,
+	textOf,
+	toolsNamed,
+	waitFor,
+} from "./chat-support.ts";
 import { addHooks, addSection, addTask, addTool } from "./harness-support.ts";
 import { viewHistory } from "./live-support.ts";
 import { ControlledStorage, context } from "./session-support.ts";
@@ -415,7 +426,6 @@ describe("manual compaction", () => {
 		expect(prompt.endsWith("\n\nAdditional focus: focus on files")).toBe(true);
 		expect(request.options).toMatchObject({
 			cacheRetention: "none",
-			maxTokens: 800,
 			sessionId: (await chat.harness.snapshot(ProviderDoc, chat.root.id, context))!.sessionId,
 		});
 		expect(request.options?.deferred).toBeUndefined();
@@ -770,10 +780,10 @@ describe("compaction outcomes", () => {
 		addHooks(chat.setup.registry, CompactionTask, {
 			beforeCompact: (compaction) => {
 				seen.push(compaction);
-				return { summary: "FROM HOOK" };
+				return { kind: "summary", summary: "FROM HOOK" };
 			},
 		});
-		addHooks(chat.setup.registry, CompactionTask, { beforeCompact: () => ({ decline: true }) });
+		addHooks(chat.setup.registry, CompactionTask, { beforeCompact: () => ({ kind: "decline" }) });
 		await history(chat);
 		const outcome = await result(chat, await chat.root.compact("why", context));
 		expect(outcome.status).toBe("completed");
@@ -800,7 +810,7 @@ describe("compaction outcomes", () => {
 
 	it("completes without a summary when a hook declines", async () => {
 		const chat = await open();
-		addHooks(chat.setup.registry, CompactionTask, { beforeCompact: () => ({ decline: true }) });
+		addHooks(chat.setup.registry, CompactionTask, { beforeCompact: () => ({ kind: "decline" }) });
 		await history(chat);
 		expect(await result(chat, await chat.root.compact(undefined, context))).toEqual({
 			status: "completed",
@@ -870,7 +880,7 @@ describe("compaction outcomes", () => {
 	});
 
 	it("adds no usage when a hook declines or supplies the summary", async () => {
-		for (const decision of [{ decline: true } as const, { summary: "HOOK" }]) {
+		for (const decision of [{ kind: "decline" } as const, { kind: "summary", summary: "HOOK" } as const]) {
 			const chat = await open();
 			addHooks(chat.setup.registry, CompactionTask, { beforeCompact: () => decision });
 			await history(chat);
@@ -881,7 +891,8 @@ describe("compaction outcomes", () => {
 		}
 	});
 
-	it("caps maxTokens at the model's output limit and sends no tools", async () => {
+	// #13546: a cap at 0.8 * reserveTokens left too little room for thinking at high levels.
+	it("sets no maxTokens and sends no tools", async () => {
 		const chat = await open();
 		addTool(
 			chat.setup.registry,
@@ -898,8 +909,7 @@ describe("compaction outcomes", () => {
 		chat.faux.summaries.push(summary());
 		await result(chat, await chat.root.compact(undefined, context));
 		const request = chat.faux.summaryRequests[0]!;
-		// 0.8 * 2000 = 1600, above the model's 900.
-		expect(request.options?.maxTokens).toBe(900);
+		expect(request.options?.maxTokens).toBeUndefined();
 		expect(request.messages).toHaveLength(2);
 		expect(request.messages.some((message) => message.role === "system" && message.toolsAdded !== undefined)).toBe(
 			false,
@@ -1120,7 +1130,7 @@ describe("blocking threshold compaction", () => {
 		const chat = await open({ contextWindow: 1000 });
 		await history(chat);
 		chat.setup.settings.compaction = BLOCKING;
-		addHooks(chat.setup.registry, CompactionTask, { beforeCompact: () => ({ decline: true }) });
+		addHooks(chat.setup.registry, CompactionTask, { beforeCompact: () => ({ kind: "decline" }) });
 		await turn(chat, text("u4", 200), "a4");
 		expect((await kinds(chat.root)).includes("pi.compaction")).toBe(false);
 		expect(firstUserText(chat.faux.agentRequests.at(-1)!.messages)).toBe(text("u1", 100));
@@ -1135,6 +1145,8 @@ describe("blocking threshold compaction", () => {
 		await history(chat);
 		chat.setup.settings.compaction = BLOCKING;
 		chat.faux.summaries.push(failure("bad request"));
+		const ends: RunEnd[] = [];
+		addHooks(chat.setup.registry, GenerationTask, { onRunEnd: (end) => void ends.push(end) });
 		const requests = chat.faux.agentRequests.length;
 		const input = await chat.root.submit({ type: "input", content: text("u4", 200) }, context);
 		expect(await input.wait(context)).toMatchObject({
@@ -1142,6 +1154,17 @@ describe("blocking threshold compaction", () => {
 			reason: "model_error",
 			detail: "Compaction failed: Summarization failed: bad request",
 		});
+		// Its run's end says the same, and ends at the input: the compaction appended nothing.
+		const user = (await chat.root.entries({}, 1, undefined, context)).items[0]!;
+		expect(ends).toEqual([
+			expect.objectContaining({
+				kind: "unanswered",
+				reason: "model_error",
+				detail: "Compaction failed: Summarization failed: bad request",
+				first: user.id,
+				last: user.id,
+			}),
+		]);
 		expect(chat.faux.agentRequests).toHaveLength(requests);
 		expect((await kinds(chat.root)).at(-1)).toBe("pi.user");
 		const state = await live(chat);
@@ -1301,7 +1324,7 @@ describe("overflow compaction", () => {
 	for (const [name, prepare, requests] of [
 		[
 			"declines",
-			(chat: Chat) => addHooks(chat.setup.registry, CompactionTask, { beforeCompact: () => ({ decline: true }) }),
+			(chat: Chat) => addHooks(chat.setup.registry, CompactionTask, { beforeCompact: () => ({ kind: "decline" }) }),
 			0,
 		],
 		["fails", (chat: Chat) => chat.faux.summaries.push(failure("bad request")), 1],
@@ -1522,7 +1545,7 @@ describe("compaction estimates and interactions", () => {
 						{ ownership: { kind: "task", taskId: api.taskId }, conversationId: chat.root.id },
 					);
 				}, hookContext);
-				return { summary: "HOOK" };
+				return { kind: "summary", summary: "HOOK" };
 			},
 		});
 		await history(chat);
@@ -1587,9 +1610,12 @@ describe("compaction live status", () => {
 				trigger: "manual",
 				blocking: false,
 				attempt: 1,
-				retry: { at: expect.any(Number), error: "overloaded" },
+				retry: { from: expect.any(Number), at: expect.any(Number), error: "overloaded" },
 			},
 		]);
+		// The backoff's length, so a late joiner shows how much of it has passed.
+		const { from, at } = (late.value.docs["pi.live"] as LiveState).compactions![0]!.retry!;
+		expect(at - from).toBe(60_000);
 		await late.stop();
 		await chat.harness.abortTask(id, context);
 		await waitFor(async () => (await live(chat)).compactions === undefined);
@@ -1728,7 +1754,7 @@ describe("compaction recovery", () => {
 		await chat.harness.close(context);
 	});
 
-	it("resumes a retry backoff after reopen", async () => {
+	it.skipIf(ON_STORE_STORAGE)("resumes a retry backoff after reopen", async () => {
 		const path = await sqlitePath();
 		let chat = await first(path);
 		let now = Date.now();
@@ -1924,7 +1950,7 @@ describe("compaction edge cases", () => {
 		addHooks(chat.setup.registry, CompactionTask, {
 			beforeCompact: () => {
 				asked++;
-				return { decline: true };
+				return { kind: "decline" };
 			},
 		});
 		chat.faux.agent.push(failure("overloaded"));
@@ -2438,18 +2464,16 @@ describe("per-model compaction overrides", () => {
 		await chat.harness.close(context);
 	});
 
-	it("applies the model's override when a compaction selects and sizes its summary", async () => {
+	it("applies the model's override when a compaction selects its range", async () => {
 		const chat = await open();
 		await history(chat);
 		chat.setup.settings.compaction = {
 			...MANUAL,
 			keepRecentTokens: 100_000,
-			modelOverrides: { "faux/faux-1": { keepRecentTokens: 150, reserveTokens: 500 } },
+			modelOverrides: { "faux/faux-1": { keepRecentTokens: 150 } },
 		};
 		chat.faux.summaries.push(summary());
 		expect((await result(chat, await chat.root.compact(undefined, context))).status).toBe("completed");
-		// 0.8 * 500 from the override, below the model's 900.
-		expect(chat.faux.summaryRequests[0]!.options?.maxTokens).toBe(400);
 		const messages = (await chat.root.context(context)).messages;
 		expect(messages.slice(1).map(userText)).toEqual([text("u3", 100), text("a3", 100)]);
 		await chat.harness.close(context);
@@ -2459,37 +2483,37 @@ describe("per-model compaction overrides", () => {
 // #11771: per-conversation compaction settings.
 describe("per-conversation compaction settings", () => {
 	it("resolves model-specific over general, and the conversation over the harness at the same level", async () => {
-		// The summary's maxTokens is 0.8 * the resolved reserveTokens, below the model's 900.
+		// The resolved keepRecentTokens decides how many of the six 100-token messages stay verbatim.
 		const cases: {
 			readonly harness: CompactionSettings;
 			readonly conversation: CompactionSettings;
-			readonly maxTokens: number;
+			readonly kept: number;
 		}[] = [
-			{ harness: {}, conversation: { reserveTokens: 500 }, maxTokens: 400 },
+			{ harness: {}, conversation: { keepRecentTokens: 350 }, kept: 4 },
 			{
-				harness: { modelOverrides: { "faux/faux-1": { reserveTokens: 250 } } },
-				conversation: { reserveTokens: 500 },
-				maxTokens: 200,
+				harness: { modelOverrides: { "faux/faux-1": { keepRecentTokens: 250 } } },
+				conversation: { keepRecentTokens: 350 },
+				kept: 3,
 			},
 			{
-				harness: { modelOverrides: { "faux/faux-1": { reserveTokens: 250 } } },
-				conversation: { reserveTokens: 500, modelOverrides: { "faux/faux-1": { reserveTokens: 125 } } },
-				maxTokens: 100,
+				harness: { modelOverrides: { "faux/faux-1": { keepRecentTokens: 250 } } },
+				conversation: { keepRecentTokens: 350, modelOverrides: { "faux/faux-1": { keepRecentTokens: 150 } } },
+				kept: 2,
 			},
 			{
 				harness: {},
-				conversation: { reserveTokens: 500, modelOverrides: { "faux/other": { reserveTokens: 125 } } },
-				maxTokens: 400,
+				conversation: { keepRecentTokens: 350, modelOverrides: { "faux/other": { keepRecentTokens: 150 } } },
+				kept: 4,
 			},
 		];
-		for (const { harness, conversation, maxTokens } of cases) {
+		for (const { harness, conversation, kept } of cases) {
 			const chat = await open();
 			await history(chat);
 			chat.setup.settings.compaction = { ...MANUAL, ...harness };
 			await chat.root.configure({ compaction: conversation }, context);
 			chat.faux.summaries.push(summary());
 			expect((await result(chat, await chat.root.compact(undefined, context))).status).toBe("completed");
-			expect(chat.faux.summaryRequests[0]!.options?.maxTokens).toBe(maxTokens);
+			expect((await chat.root.context(context)).messages.slice(1)).toHaveLength(kept);
 			await chat.harness.close(context);
 		}
 	});
@@ -2602,7 +2626,7 @@ describe("pi.live migrations", () => {
 			(await tx.doc(LiveDoc, conversationId)).compactions![0]!.attempt = 3;
 		}, context);
 		expect(await stored()).toMatchObject({
-			version: 3,
+			version: 4,
 			value: { compactions: [{ trigger: "threshold", attempt: 3 }], compactionFailure: { trigger: "manual" } },
 		});
 		await session.close(context);
@@ -2639,6 +2663,53 @@ describe("pi.live migrations", () => {
 			(await tx.doc(LiveV2, conversationId)).run = { taskId: 9, inputs: [4], turns: 3 };
 		}, context);
 		expect((await session.snapshot(LiveDoc, conversationId, context))?.run?.turns).toBe(3);
+		await session.close(context);
+	});
+
+	it("gives a version 3 pending retry its start `from` as its `at`", async () => {
+		const session = createSession(new MemoryStorage());
+		const LiveV3 = defineDoc<JsonObject>({
+			kind: "pi.live",
+			version: 3,
+			scope: "conversation",
+			history: "latest",
+			fork: "initial",
+			initial: () => ({}),
+			checkpointWhen: () => false,
+		});
+		const conversationId = await session.commit(
+			async (tx) => (await tx.createConversation({ ownership: { kind: "ownerless" } })).id,
+			context,
+		);
+		await session.commit(async (tx) => {
+			const live = await tx.doc(LiveV3, conversationId);
+			live.run = { taskId: 9, inputs: [4], turns: 1 };
+			live.generation = { attempt: 2, retry: { at: 61_000, error: "overloaded" } };
+			live.compactions = [
+				{ taskId: 7, trigger: "manual", blocking: false, attempt: 1, retry: { at: 5_000, error: "busy" } },
+				{ taskId: 8, trigger: "threshold", blocking: false, attempt: 1 },
+			];
+		}, context);
+		const read = await session.snapshot(LiveDoc, conversationId, context);
+		expect(read).toEqual({
+			run: { taskId: 9, inputs: [4], turns: 1 },
+			generation: { attempt: 2, retry: { from: 61_000, at: 61_000, error: "overloaded" } },
+			compactions: [
+				{
+					taskId: 7,
+					trigger: "manual",
+					blocking: false,
+					attempt: 1,
+					retry: { from: 5_000, at: 5_000, error: "busy" },
+				},
+				{ taskId: 8, trigger: "threshold", blocking: false, attempt: 1 },
+			],
+		});
+		// A generation without a backoff is left as it was.
+		await session.commit(async (tx) => {
+			(await tx.doc(LiveV3, conversationId)).generation = { attempt: 1 };
+		}, context);
+		expect((await session.snapshot(LiveDoc, conversationId, context))?.generation).toEqual({ attempt: 1 });
 		await session.close(context);
 	});
 });

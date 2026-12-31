@@ -1,7 +1,7 @@
 # host
 
 Hosts, facets, objects, natives and references: hosts serving `local` and `remote` types, with failures and retries,
-principals and variants, links to children, to a parent and over routes to addressable hosts (with relays between
+principals, ticks and the members they give, links to children, to a parent and over routes to addressable hosts (with relays between
 them), the heartbeat, the `ctx` of method handlers, (slice 4b) revocation, cycles across hosts, presence,
 keep-alive counts, size limits per part and compression at the origin, (slice 5) routines and the objects' jobs
 (declared here, built in `jobs/`), (slice 6a) the host's store: tables, persisted documents and eager table
@@ -17,7 +17,7 @@ import { createHost, defineFacet, sleep } from "./index.ts";
 
 const facet = defineFacet<AppPrincipal>((host) => {     // a facet declares only: types to serve
 	host.serve(Notes, (_, self) => {                       // empty params: activated at load, lives until close
-		const notes = self.state(NotesDoc);
+		const notes = self.document(NotesDoc);
 		const info = self.get(SessionInfo, {});
 		const watcher = self.open(                          // a native: opened during activation, closed at the end
 			async (ctx) => watchDir(info.dataDir.value, ctx.abortSignal),
@@ -49,11 +49,10 @@ const facet = defineFacet<AppPrincipal>((host) => {     // a facet declares only
 		const store = self.get(Notes, {});                  // live before this object is
 		return { summary: self.derive([store.count], ([c]) => `${conversation}: ${c}`) };
 	});
-	host.serve(NotesView, (_, principal, self) => {       // remote: one object per principal key, one variant
+	host.serve(NotesView, (_, _principal, _admitted, self) => {   // remote: one object per principal key
 		const store = self.get(Notes, {});
-		if (principal.kind === "guest") return { variant: "reader", members: { count: store.count } };
-		return { variant: "editor", members: { count: store.count, add: (args, ctx) => store.add(args, ctx) } };
-	});
+		return { count: store.count, add: (args, ctx) => store.add(args, ctx) };   // `add` given by `write`: owners
+	}, { admit: (_, principal) => constant(principal.kind === "guest" ? allow({}) : allow({ granted: ["write"] })) });
 });
 
 const host = createHost<AppPrincipal>({
@@ -80,7 +79,7 @@ Addressable hosts and routes (slice 4a): a server routes holds of worker types t
 export const Server = hostKind("server");
 export const Session = hostKind("session", { id: str() });
 export const Notes = remote("notes", { version: 1, params: { session: str() },
-	hostAddress: ({ session }) => Session({ id: session }), variants: { … } });
+	hostAddress: ({ session }) => Session({ id: session }), state: { … }, methods: { … } });
 
 const server = createHost<P>({ address: Server(), principal: { kind: "server" }, onError });
 server.route(Session, {                                   // before load, one route per kind
@@ -124,7 +123,10 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
 ```
 
 - `createHost<P, R>({ address?, principal?, principalKey?, telemetry?, onError, closeTimeout?, readyTimeout?,
-  reloadDrainTimeout?, heartbeat?, revokedBy?, compression? })`; `R` is the app's revocation type (JSON). `address` (`Session({ id: "S1" })`, see `contracts/`'s `hostKind`) makes the host addressable: it serves only
+  reloadDrainTimeout?, heartbeat?, revokedBy?, compression?, callWindow?, eventWindow? })`; `R` is the app's revocation
+  type (JSON). `callWindow` (10,000) is the call window it announces on a link it was not given as trusted (none on a
+  trusted one: `remote/`); `eventWindow` (32) how many of its own `event` messages stay unacknowledged per link and
+  origin (a full window drops a flush's events, below). `address` (`Session({ id: "S1" })`, see `contracts/`'s `hostKind`) makes the host addressable: it serves only
   objects placed there; without one it is a client. A host with a `principal` acts as it for its own requests; a host
   without one (a client) has none. A host serves remote types only with both a principal and an address (`serve` of a
   remote type throws at `load` otherwise).
@@ -137,7 +139,8 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   `heartbeat: { ping?, close? }`: a link silent for `ping` ms (15 s)
   sends a `ping`, one silent for `close` ms (30 s), its handshake included, is closed (its references go `loading`);
   one interval timer per host (`min(ping, close) / 10`), running only while it has links. A handler that blocks the
-  event loop longer than `close` gets its links closed by its peers; its own late tick counts the time it did not run
+  event loop longer than `close` gets its links closed by its peers (each closing host reports it once, `link_closed
+  { reason: "heartbeat", role }`, and counts it in `chord.links.closed { reason }`); its own late tick counts the time it did not run
   (a block, a sleeping laptop) as no silence, so its links ping at once instead of closing.
 - `revokedBy(principal) => R[]`: what revokes a principal; its revocation keys are the canonical JSON of each value,
   computed once per principal object (cached weakly). `host.revoke(r, ctx)`, synchronously: every remote object whose
@@ -155,12 +158,21 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   `revoke` arriving on any link but the parent is ignored; nothing is replayed to links made later. Revocation is an
   end, not a blocklist: a later hold for the principal (a new authentication) binds a new object. Local objects have
   no principal and are never revoked.
+- `host.updatePrincipal(update, ctx)` (design §4, "Principal updates"): what the principals of open links are now, for
+  what the principal key leaves out (a person's name). `update(principal)` is asked for the principal of every open child
+  and route link (never the parent link, never the host's own), which it only reads: its answer replaces it there,
+  `undefined` leaves it; an answer of another kind or key throws `invalid/args` before any link is updated. No link
+  closes, nothing binds again and no factory or admission runs again: a call that starts after it on those links' holds
+  sees the new principal, and so do the references it takes, here and at the hosts behind this one's routes, told by a
+  `principal` message; a call under way keeps the one it started with. An object keeps the principal it was made with for
+  its own work (`self.get`, routines), as its factory's: a handler reads what the key leaves out from `ctx.principal`.
 - `host.references(Type)` (also on a facet's `host`): a JSON watchable `{ params, principal?, incarnation }[]`, one entry per
   reference to an object of `Type` here: a binding of this host (`host.get`, `self.get`, `ctx.get`) or a hold over a
   link served here. `principal` is the reference's (absent for a local type); `incarnation` its caller's (a
   tab's own through a relay, this host's for its own references; a `ctx.get` reference the call's). Entries are
   added when a reference binds and removed when it ends, in the batch where that happens (a link drop is a departure
-  derives see at once); lingering objects have none. The list is made for the first `references(Type)` (with the
+  derives see at once), and replaced where they are when their hold's principal is updated (`updatePrincipal`); lingering
+  objects have none. The list is made for the first `references(Type)` (with the
   references existing then) and kept; while watched, a batch's changes are folded into the published list once (one
   splice op per removal, one for the additions: a revoke of many holds is one list and one frame), otherwise it is
   built on its next read. A departure discovered while a commit's links send (a transport failing on send) lands in
@@ -193,13 +205,21 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
 - `onError(error: HostError)` gets everything that fails in the background, by `kind` (`failure` where the value is a
   `FailureCause`, `error` otherwise; a position is `{ kind: "on" | "onLive" | "native", position }`, from 1):
   `activation_failed` (`object`, `failure`: every failed attempt), `object_failed` (`object`, `failure`: a live object
-  failed, slice 6a), `storage_failed` (`error`: the host's store stopped; the host closes itself), `derive_failed`
+  failed, slice 6a; or a reload's start of a fate or of a new host-lifetime object threw, `broken`, the object removed
+  and the reload going on), `reload_step_failed` (`step`: `undeclared` | `wake`, `name`, `error`: a step of a reload
+  after its commit threw on one item, a fault in Chord; the reload went on with the rest: a missed report of the
+  undeclared registry `name`, or a request waiting for `name` that lets go of what it took and ends with the error),
+  `storage_failed` (`error`: the host's store stopped; the host closes itself), `derive_failed`
   (`object`, `member?`, `error`: a derive's compute threw, once per failure episode, watched or not; `member` when it is
-  an exposed state member), `query_failed` (`object`, `table`, `error`: a live query's run in a commit threw, once per
-  failure episode; the query is a failed member until a good run), `close_failed` (`object`, `native` position,
+  an exposed state member), `query_failed` (`object`, `query`, `error`: a live read's run failed after its object went live,
+  once per failure episode; the member is failed until a good run; `query` is the table's name for `self.query`, the
+  named query's label otherwise), `close_failed` (`object`, `native` position,
   `error`: a close that threw while nobody waited), `close_timeout` (`object`, `native`: a close still running at its `closeTimeout`, a possible leak), `drain_timeout` (`object`: calls still running at `closeTimeout`, or at `reloadDrainTimeout` for a reload's restart; their natives close anyway),
-  `listener_error` (a throwing watch listener), `delivery_failed` (a frame delivery or a link's flush that threw) and
-  `protocol_error` (`error`: what closed a link, see `link/`) and `resolve_failed` (`address`: its key, `error`: a
+  `listener_error` (a throwing watch listener or event listener: its subscription ends), `event_mapping_failed`
+  (`object`, `member`, `version`, `error`: an event mapping for an older consumer threw; that emit is dropped for that
+  version only; once per failure episode), `delivery_failed` (a frame delivery or a link's flush that threw) and
+  `protocol_error` (`error`: what closed a link, see `link/`), `link_closed` (`reason: "heartbeat"`, `role`: the
+  heartbeat closed a link whose peer stayed silent past `close`; its holders here wait `loading`; slice 15 §4) and `resolve_failed` (`address`: its key, `error`: a
   route's `resolve` rejected; the address's holders fail `waiting` with it), `routine_failed` (`object`, `routine`: its position,
   `error`: a routine call threw, or its watch could not be taken; a source's failure calls never reach a routine), `job_failed` (`object`, `job`,
   `id`, `error`: a run threw, not after an abort), `job_finish_failed` (the same: a `finish` threw; it is retried) and
@@ -211,7 +231,9 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   refused here for a name, in the unbound index, and a registry value waited for while it has none, one wait per
   value; one timer per host, `unbound-clock.ts`), `transaction_cancelled` (`object`, `error`: the abort reason of the
   context a document change or transaction was started with, which ended before it committed: a root whose `fn`
-  returned, a caller that cancelled, its object's end; besides the rejection), `registry_undeclared` (`registry`,
+  returned, a caller that cancelled (a caller object's end included); besides the rejection; not when its own
+  object's end cancelled it: the abort came from a signal its attempt aborted to end its own work and the failure is
+  that cancellation, ERNDL-1190), `registry_undeclared` (`registry`,
   `plugins`: at a publication, or when a host-lifetime object's contributions enter, a registry with contributions and
   no provider here; again only once its contributing plugins change) (decision "Mistakes that wait are reported at
   once"), and
@@ -234,9 +256,11 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   `unavailable/undeclared`; a first `compose` or the version mapping that threw; a version the provider does not serve:
   `contract_mismatch`) the attempt parks `failed { waiting }` naming the registry, and every change of whether the value
   is usable wakes it. `host.registry(R, ctx, { readyTimeout? })` waits the same way up to its deadline (before `load`:
-  `not_ready` at once), and rejects with the last error. The last good composition is kept only while every contribution it was
-  built from is still in the table (a contributor that fails or ends drops it: `.value` throws until `compose`
-  succeeds).
+  `not_ready` at once), and rejects with the last error. `host.usableRegistry(R)` answers synchronously what
+  `host.registry` would resolve with at that moment (the value while usable, by the same predicate, else `undefined`:
+  before the publication, from `close` on, and without a usable value), so UI reads it in a first render. The last
+  good composition is kept only while every contribution it was built from is still in the table (a contributor that
+  fails or ends drops it: `.value` throws until `compose` succeeds).
 - **Wake signals** (`self.retryOn(...sources)`, D2): registry values (constants are accepted and never wake; anything
   else throws: a reference's member, the attempt's writable, `ref.state`). The object follows them from the factory's
   return (before hydration, references and natives, so a failed open still has them) until the next attempt's
@@ -275,7 +299,11 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   because their new code failed before (a build, an evaluation: the plugins component): the same for the closure rule.
   The report lists them all in `failed`; the rest commits. `ctx`'s abort before the commit rejects `aborted` and
   changes nothing; after it, it ends only the wait for the report: `aborted` with `details.committed`
-  (`CommittedReload`: `added`, `changed`, `removed`, `failed` by plugin name), the commit standing. The report's
+  (`CommittedReload`: `added`, `changed`, `removed`, `failed` by plugin name), the commit standing. After its commit a
+  reload never rejects otherwise: each fate and each step after it (the undeclared registries' report, the new
+  host-lifetime objects' start, the wake of the waiting requests) is contained per item and a throw is reported to
+  `onError`; a new host-lifetime object whose start threw stays absent until a request, the next reload or a process
+  restart starts it. `load` is not contained: a throw after its publication rejects it, a failed start. The report's
   `objects` give each affected object's fate: `ended` (its type removed; holders wait `not_served`), `retried` (it was
   not live), `restarted`, or `parked { cause }` (a restart whose successor's recorded requests found a failure, a
   retry whose new attempt waits for a dependency). Every live object restarts (decision "Reload restarts every
@@ -287,8 +315,11 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   close (`reload`) and the successor runs its factory. Consumers whose version the old attempt binds see the object
   `live` meanwhile. A wait of old work that its own old attempt blocks fails at once with `unavailable/reload_cycle`.
   A root opened inside a method takes the method's `ctx` (`withoutAbortSignal(ctx)`), so its calls are old work too.
-- `host.hold(Type, params, ctx, { readyTimeout? })`: a reference at once (`Held<C>`: its `variant` is `undefined` until
-  its first binding), which follows its object until released and never rejects: `loading`
+  An object old work creates is old work during its first activation (its opener's calls run on the open old
+  attempts); an object keeps its creator's context only for that activation, then only its telemetry
+  (`CreatorContext`), so a child that outlives its creator keeps no retired code.
+- `host.hold(Type, params, ctx, { readyTimeout? })`: a reference at once (`Reference<C>`: its `granted` is empty and its
+  given members are all there until its first binding), which follows its object until released and never rejects: `loading`
   while the object activates, retries or is parked on dependencies under way, while there is no parent link or it is
   down; `failed` while the object is failed and no attempt runs, or while nothing fits it (`waiting`: not served where
   it goes, another version; bound when a publication serves it) or its object is parked on a failed dependency;
@@ -347,23 +378,33 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   of the parent path that is not released is held on it again, with this link's own ids (see `remote/`). `principal`
   is who the parent is; holds arriving on it may name whom they act for (`principal`, `incarnation`), which this host
   honours. Connecting before `load` lets factories that reference remote types go live without waiting (W6).
-- `host.route(Kind, { authorize, resolve }, ctx)`, before `load`, once per kind (`ctx`: the parent of its `resolve`s
-  and of the work arriving on its links, with their telemetry; aborted for them at host close): how this host reaches
-  hosts of `Kind`.
-  `authorize(principal, address)` runs for every hold routed over it with the hold's principal, before anything
-  starts (`false`: broken `forbidden`; a throw: broken with that error). `resolve(address, context)` returns `{ link,
-  principal, trusted?, codec? }`, the address's link (role `route`); it runs at most once at a time per address, later
-  holds wait for it, and `context` is aborted only when the host closes (a link it returns later is closed at once). A
-  `resolve` whose holds were all released meanwhile finishes and its link is kept. A route has no timer (slice 10
-  R2): a rejection (`resolve_failed`), a link closed already, or a link closing before its handshake fails the
-  address's holders `failed { waiting }` with that error (they stay on its path: its next link binds them); the
-  address resolves again only for a new hold, on `retry`, or once after a link that completed its handshake dropped
-  while held. It returns a `RouteHandle`: `retry(address)` ends the address's failure and suspension and resolves it
-  now if held; `suspend(address)` resolves nothing for it while it has holders (they fail `waiting`,
-  "<key>: suspended", once its link is gone), forgotten with its last holder. A `resolve` returns the link before the
-  worker loaded (the worker connects first): waiting for its `load` could deadlock. Chord closes a route link itself
-  only at `host.close`, on the heartbeat and on a protocol error. When this host holds over a route link it sends whom each hold acts for (the table in `remote/`):
-  a guest's handler that `ctx.get`s a worker type reaches the worker as the guest.
+- `host.route(Kind, { authorize, resolve }, ctx)`, before `load`, once per kind (`ctx`: the parent of its `resolve`s and
+  of the work arriving on its links, with their telemetry; aborted for them at host close): how this host reaches hosts
+  of `Kind`. `authorize(principal, address)` runs for every hold routed over it with the hold's principal, before
+  anything starts (`false`: broken `forbidden`; a throw: broken with that error). `resolve(address, context)` returns `{
+  link, principal, trusted?, codec?, opened?, refused? }`, the address's link (role `route`; `opened(incarnation)` is
+  called once at its handshake with the incarnation of the host at the other end, before anything else that host sent is
+  handled: an app's worker runner may record it); it runs at most once at a time per address, later holds wait for it, and
+  `context` is aborted only when the host closes (a link it returns later is refused). A `resolve` whose holds were all
+  released meanwhile finishes and its link is kept. A `resolve` that completes while the address is still suspended
+  serves nobody (ERNDL-1293): a link is refused (the route calls `refused()`, then closes the link; neither may throw,
+  nor the link's close listener), so the starter stops that worker as a stop; a rejection is not reported and is no
+  failure of the address; the holders, if the address is still suspended afterwards, wait `failed { waiting }`
+  "suspended". A suspension lifted before the resolve completes for a holder (a `retry`, the last holder's release
+  followed by a new hold) takes its link as usual, and after a rejection the address resolves again (D120); one the last
+  holder's release lifted with nobody holding the address at completion refuses the link (or lets a rejection go) and
+  the address goes (D131); `refused` is never called for a taken link. A route has no timer (slice 10 R2): a rejection
+  (`resolve_failed`), a link closed already, or a link closing before its handshake fails the address's holders `failed
+  { waiting }` with that error (they stay on its path: its next link binds them); the address resolves again only for a
+  new hold, on `retry`, or once after a link that completed its handshake dropped while held. It returns a
+  `RouteHandle`: `retry(address)` ends the address's failure and suspension and resolves it now if held;
+  `recover(address)` is `retry` except that a suspended address is left as it is (a rollout keeps a stopped address
+  stopped); `suspend(address)` resolves nothing for it while it has holders (they fail `waiting`, "<key>: suspended",
+  once its link is gone), forgotten with its last holder, and says whether it suspended (`false`: nobody holds it). A
+  `resolve` returns the link before the worker loaded (the worker connects first): waiting for its `load` could
+  deadlock. Chord closes a route link itself only at `host.close`, on the heartbeat and on a protocol error. When this
+  host holds over a route link it sends whom each hold acts for (the table in `remote/`): a guest's handler that
+  `ctx.get`s a worker type reaches the worker as the guest.
 - `host.close(ctx)`: aborts every route's `resolve`, closes its links first, children, routes, then the parent (no
   `gone` goes out), ends every remote reference (`released/closed`, parked calls rejected with it), every request
   still unbound (waiting for the publication or a provider) and every waiting `host.registry` (`released/closed`, at
@@ -379,7 +420,7 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   one open host at a time (`invalid/args` otherwise) and closes after it. A backend error stops the store: the host
   reports `storage_failed` once and closes itself. A `local` type with empty params may then declare
   `self.table(definition)` (once per table name), live queries over them (`self.query(table, q, limit)`, below) and
-  persisted documents (`defineState(..., { persist: true, checkpointWhen })`); the types refuse them elsewhere (P3),
+  persisted documents (`defineDocument(..., { persist: true, checkpointWhen })`); the types refuse them elsewhere (P3),
   and so does the factory at runtime. Its activation loads the persisted singletons and pinned keys, then creates or
   migrates its tables (the `readyTimeout` deadline paused meanwhile, resumed with its remaining budget), then runs its
   live queries, then binds its references.
@@ -392,16 +433,110 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   factory did not declare. A run that fails (a row its code cannot read) makes it a failed member, as a throwing
   derive: one failure call, `query_failed` once, `[["r", rows]]` at the next good run; the object stays live. It is
   no native: a reload's restart runs the successor's live queries again at its activation.
+- Named queries (slice 14; `named-query.ts`, `query-reader.ts`, `read-declarations.ts`): a `local` contract lists them with `queries(Item,
+  { name: argsSchema })`; the table's owner returns `self.queries(table, { map, reads?, partnerReads? }, { name:
+  builder })` for the member (a query not listed is private and given as `[argsSchema, builder]`). Any object on
+  the host reads one in its factory with `self.liveQuery(ref.member.name, args, { first })` (`{ rows, more }`) or
+  `self.count(ref.member.name, args)` (exact, every matching row read on each run), or anywhere with `page(args, n,
+  ctx, { after })`. A reference's `queries` member makes each named query's handle (`ReferenceQuery`) on its first use
+  and keeps it as an own property; its label is built when asked (slice 15 §5). `args` may be a watchable: the member keeps its rows until the read for the new arguments has
+  run. Readers open during activation, after the member check and before the natives (a waiting attempt holds
+  none); a first run that fails parks the object `failed { waiting }` until a later run succeeds; refused arguments and a throwing builder fail it `broken`. A
+  provider's restart does not restart its readers: they read the successor's query and give one frame, none when
+  the rows are equal. `self.query` given a named query, and `self.liveQuery` given a table, throw naming the other.
+  **A facade** (decision "A facade re-exposes a reference's named queries", ERNDL-1290, D115; `query-facade.ts`):
+  a `queries` member may be a reference's (`persons: store.persons`), its contract listing a subset with the owner's
+  argument and item schemas (checked at the member check); its readers read the owner's declaration through every
+  facade and share the owner's reads. Readers are told `instance`, `moved { members }` or `gone { members }` and
+  take only their member's: a facade's attempt follows the reference of each member it re-exposes (not per reader)
+  and passes its source's changes on to its holders as changes of that member; when it ends it tells `gone`, and
+  its readers keep their last values (a list lets go of its windows; its `more` is the successor's) until the
+  successor's path is told. A gap in the path (resolving it answers `loading` by the states on it while a reader
+  reads again, D125) is no failure: the reader waits for the next move; a failed provider or reference on the path
+  and a builder's own error fail it, and a failure ends the gap.
+- Lists (slice 14, decision "A list is its query's rows through one end"; `list.ts`, `list-window.ts`,
+  `store/window.ts`): `self.list(name, [[namedQuery, args]], { first })` returns `{ value, more }` for a state
+  member of `{ rows, moreAfter }` and a method. A list is the query's rows from the start of its order through one
+  end position (all of them while it has none; `moreAfter` is "it has an end"): one read of the store, a window,
+  which follows each commit by the rows it wrote (the query's statement restricted to what a written row pairs
+  with) and changes only those rows, as splices its frame sends as ops (`store/window-rows.ts`, D61), or runs through
+  its end for a write it cannot follow. `more` moves the end `first` rows on. The object keeps
+  a list's end by its name across attempts (`ChordObject.listMemory`): the same query, order and arguments open
+  through it, other arguments a first page. One source for now. The ops of a splice (rows of a key put back sending
+  their own diff) are `list-ops.ts`, shared with lists over an ordered source. A list read whole (ERNDL-1411):
+  `self.list(name, source)` without options returns `WholeList<T>`, `{ value }`, over a named query or an ordered
+  member; its pages (`WindowPages`, `pagesOf` in `read-declarations.ts`) are `{ kind: "whole" }`, so its window's
+  first run reads every row (`LIMIT -1`) or takes every row of the source, it never has an end, nothing asks it for a
+  page; its object keeps no end for it from its declaration (`ListLifecycle`'s constructor, `keptFor` and `keep`): it
+  always opens whole, and a paged successor opens a first page, also when it never showed a value.
+- Every list's lifecycle (D241; `list-lifecycle.ts`): `ListLifecycle`, the base of both lists, holds a list's name,
+  pages (`first` rows each, or the whole list), `more` requests, the end its object keeps, the gap while what it reads
+  stopped serving, and its failure, retirement, pause (which ends the gap, D3), attempt's end and `more`'s wait; each
+  list keeps its windows and `ask`.
+- Lists over an ordered source (ERNDL-1317, D231, D232; `ordered-source.ts`, `ordered-member.ts`, `ordered-window.ts`,
+  `ordered-list.ts`, `sorted-splices.ts`): a local contract's `ordered(Row, { key, order, direction })` member is
+  implemented by `self.ordered(attach)`, another runtime's rows in the member's order (its value the whole array, each
+  change a call with ops on it), attached only while a list reads it; `self.list(name, ref.rows, { first })` over a
+  reference's ordered member (`ReferenceOrdered`, resolved through the binding as a named query is) keeps a window per
+  list: the rows through one end, top-level splices in ascending order clipped to it (anything else taken whole), `more`
+  read from the source's rows at its call, `moreAfter` exact. Screens of one provider object share its source.
+  `sortedSplices(before, after, ordered)` gives a provider that recomputes whole its ops. `self.ordered(attach, {
+  project })` (ERNDL-1381) holds the owner's values instead, in the order of their rows, each window projecting the
+  values it shows; such a source applies every call at once (never queued), so its owner may splice in place. An ordered
+  source's and an ordered list's failures are reported on a microtask, once the failing call is applied.
+  `self.ordered(over, attach)` (ERNDL-1399) attaches for the value a writable holds: the source is a dependent of it,
+  and each new value lets go of the attachment, starts every window again as a first page (its list moving it to the
+  read of the new input, `OrderedRead.input`, a token per input) and attaches the new input. A facade re-exposing an
+  ordered member, and a list over the object's own source, are refused (a list reads an ordered member only through a
+  reference to its provider).
+- Cached tables (ERNDL-1354; `cached-table.ts`, `cached-member.ts`, the store's `cache*.ts`): `self.cache(table, spec)`
+  in the table owner's factory (`AttemptCaches`) checks its spec, loads every row after the tables are prepared, in
+  the host data gate and before the object goes live (a failed load is `broken`), and ends with the attempt (its reads
+  throw, a load under way stops, the store keeps it current no more; a successor loads afresh); an attempt's caches
+  share one interner and one commit feed: `self.subscribeCommit(listener)` (ERNDL-1389; `attempt.ts`, the store's
+  `cache-commit.ts`) is called once per commit that changed any of them, the feed made by the first `self.cache` or
+  `self.subscribeCommit`, ended with the attempt, inert in staging. A `cached` member is implemented by the attempt's own caches by name (`checkCached`: names, own
+  caches, rows, key and every declared form; a reference's read handle re-exposed is refused); a reference's member
+  (`ReferenceCached`) has a read handle per cache with no reads of its own, resolved at a step check's `read` through
+  the binding to the serving instance's caches (`resolveCached`), `unavailable` without one. Staging checks the spec
+  and the member as the activation does.
+- Admission (slice 14; `admission.ts`, `route-admission.ts`): a remote contract may declare `admission: schema`; its
+  type is served with `host.serve(Type, (params, principal, admitted, self) => …, { admit })`.
+  `admit(params, principal, self)` runs first in every attempt, declares what it reads (`self.get` with `at(key)`,
+  `self.registry`, `self.derive`, `self.liveQuery`) and returns a watchable of `allow(value)` or
+  `deny(reason, message?)`. The attempt parks on those requests, and on a denial showing `failed { denied }`
+  (`forbidden(reason, { message })`, the message as data for the person in `details.message`, part of the decision; one
+  that is no `MessageSchema` breaks; getters reject at once, dependents show the denial and heal with it, no
+  `parked_long`). From its allow on it follows the decision in the flush of the batch that changed it: an equal value
+  (canonical JSON) changes nothing, a source that only loads keeps the last decision, another value seals the attempt
+  (calls `unavailable`, except one that committed: it answers with its result) and a new one admits, a denial seals it
+  (calls `forbidden/revoked`, the same exception; its references keep their last state: values, `ref.granted` and its
+  given members), a failed source or a decision that throws seals it (the same exception) and the new attempt parks
+  `failed { waiting }`. A rebuild keeps the admission's requests until the next attempt's bound. A
+  failed admitted object still follows a denial (`failed { denied }` in place of its failure, its last values kept, out
+  of presence, its factory not run) and is retried by another allowed value. `self.job` is refused in an admitted
+  factory. Presence lists a holder from its first allow until a denial; a lingering object whose decision changes ends.
+  A reload's staging runs the new `admit` and rehearses the new factory only with a value of an equal admission
+  fingerprint. `host.route(Kind, { authorize, resolve, admit })`: a route asks one decision per principal key and
+  address with holds before it resolves or forwards anything (a verdict is told only when nothing it reads changed while
+  it was settled); a failed source leaves the holds bound on the address's link alone and forwards none on a new link
+  until it recovers; a denial releases the holds upstream, an allow shows them `loading` and forwards them again behind
+  a `ping`/`pong` fence (which relies on `resolve` returning the link to the final provider of the address); its `admit`
+  reads only contracts the app's API owns.
+- `host.deleteHostData(address, ctx, { plugin })` (slice 14) deletes only what that plugin's objects own of the
+  address, in one commit: the documents and tables of the types the plugin serves now.
 - A table or document the code cannot read (a newer version, a history edited in place, a failed `rows` step or
   `migrate`) fails the object `broken`; a live object whose read fails so fails while live (`object_failed`), keeping
   its documents for the next attempt.
-- A factory `(params, self) => implementation` declares with `self.state`, `self.derive`, `self.get`, `self.open`,
+- A factory `(params, self) => implementation` declares with `self.document`, `self.derive`, `self.get`, `self.open`,
   `self.on`, `self.onLive`, `self.job` (`jobs/`), `self.registry`, `self.writable` and `self.retryOn` (below), and
   writes with `self.tx`. It runs once per attempt. The implementation has exactly the contract's members: state
   members are JSON watchables (document handles, derives, reference members, constants), methods `(args, ctx) =>
   Promise<result>`, or `(ctx) => Promise<result>` for a method without arguments (the reference omits them too:
-  `notes.clear(ctx)`). A remote factory `(params, principal, self) => ({ variant, members })` gets the principal its
-  object is for and returns one variant with exactly that variant's members.
+  `notes.clear(ctx)`). A remote factory `(params, principal, self)` (`(params, principal, admitted, self)` with an
+  admission) gets the principal its object is for and returns every member, a state or event member a tick gives as a
+  builder `() => …`, called right after the factory only if granted; a given method is exposed only if granted
+  (slice 15 §1.3, D149).
 - **Routines** (§14): `self.on(source, fn)` and `self.onLive(fn)` start right after the object went live, in the same
   turn (a method call admitted in that turn may run before the first `on` call), and stop when it ends: their ctx is
   aborted with the end's error and the drain waits for their running calls (each admitted before its handler runs: a
@@ -442,10 +577,12 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   aborted when the attempt is abandoned; `close(value, reason, ctx)` gets `{ kind: "end" | "close" | "reload" }` (end:
   last reference gone or a failed attempt; close: `host.close`; reload: slice 7) and a context aborted at its
   `closeTimeout`. Throw `broken(error)` from an open when retrying is pointless.
-- A reference has the contract's members, `state`, `retry()` and `release()`. A remote reference has `variant`, its
-  discriminant (`RefIn<C, V>` narrows the type), `undefined` before its first binding and the last bound variant while
-  loading or failed; at runtime it carries every member of every variant, and one outside the bound variant fails
-  `invalid/member`.
+- A reference has the contract's members, `state`, `retry()` and `release()`. A remote reference has its plain members,
+  the ones its ticks give while its binding granted them (optional in the types) and `granted` (the ticks and the
+  members they give at its version by the last binding it saw live: an older consumer's ticks read back through the
+  history, each only when every member it gives there is granted, and a member removed since through a tick that gave
+  it, `Target.grantedFor`; kept while it loads, waits, fails or is denied and once it ended; every given member is there
+  until it was first live or denied). A member it lacks fails: `forbidden` when not granted, else `invalid/member`.
 - `ref.state` (a `NativeWatchable<RefState>`, made on first access): `{ kind: "loading" } | { kind: "live" } | { kind:
   "failed"; cause; retryAt }` (`retryAt`: when the object's backoff window ends, `undefined` for a `broken` or
   `waiting` cause) `|
@@ -459,27 +596,51 @@ server.accept(webSocketLink(ws), { principal, limits: { part: 16 * MiB, decoded:
   | `loading` | park: sent in the order made once live, each until the reference's `readyTimeout` (`unavailable/park_timeout`) | the last value; before the first binding a read throws `not_ready` and a `watch` waits for the first value |
   | `live` | run | readable |
   | `failed` | reject at once with the cause's error | a local object that went live once (it failed live, or a retry failed): the last values, a new `watch` opens at them, no frames until a new attempt is live; otherwise reads throw the cause's error and existing watches stay open |
-  | `ended` | throw its `error` | reads throw `released`; watches end `ended` |
+  | `ended` | throw its `error` | its last state: what each member's read gave at the end (read before or not, taken once before it lets go; a member with none throws `error`, one failed on its own its failure, also a given member its last live grant lacks), and `granted`; watches end `ended`, a new `watch`, `on` or `followMembers` rejects with `error` |
+
+  A denied reference keeps its last state the same way (with one `failed` call to its watches) until the next allow
+  binds it again. An ended one keeps plain values only (no source, instance, replica or batch); a derive of a live
+  object over a dependency that ended computes on its last value.
 
   Calls made after the reference went live never overtake queued ones (a call a handler makes while they are sent
   queues behind them). A parked call is checked against its deadline when it is about to be sent, and against the
-  variant it is sent on; it also leaves the queue when its caller cancels (rejected with the reason), the reference
+  binding it is sent on; it also leaves the queue when its caller cancels (rejected with the reason), the reference
   fails (the cause's error) or is released (`released`).
 - References are the only indirection (decision of 2026-10-29): a consumer's watches and derives over `ref.member`
   attach through the reference's member (`reference-source.ts`), which passes them straight to the object instance's
   own document or derive. When the reference's target changes (a new instance after a reload, retry or restart; a new
-  object after removal and re-serving; another variant) it moves them there and sends one frame (a diff from the last
+  object after removal and re-serving; another grant) it moves them there and sends one frame (a diff from the last
   value, whole after a failure). While it points at nothing it keeps its last values: no call while loading, one
-  `failed` call while failed; a member the new variant lacks fails `invalid/member`. A failed live instance's members
+  `failed` call while failed; a member the new binding lacks fails (`forbidden` when not granted). A failed live instance's members
   (its own and re-exposed ones) are followed until the commits it admitted published, then all hold (audit A10), as a
   restart's drained instance's. The keys a reference holds on a keyed member (`at(key)`, `watch(key)`) are its own
   (`reference-keys.ts`): they follow the instance they are pinned on as long as the object does (members' rule), are
   pinned again on each new live instance, their last value kept until that pin loads; a dependent's factory pin loads
   before the dependent goes live. Older consumers read through the instance's shared mapping for their version
-  (`adapted.ts`).
+  (`adapted.ts`); their calls of a method the provider replaces run its `{ call }` in the attempt with that attempt's
+  exposed members as `current` (`Attempt.call`), kept only when the provider has a replacement.
 - `ref.retry()`: a failed object (broken too) gets an attempt now, its backoff window skipped; every reference to it
   goes `loading`. One parked `failed { waiting }` passes it on (above). Ignored while an attempt runs otherwise, once
   live and once released; over a link it is a `retry` message carrying its hop budget (`hops`).
+- **Events** (decision "Events: fire-and-forget members"; `events.ts`, `reference-events.ts`): `self.events<T>()`
+  declares an `EventSource<T>` of the attempt (any factory; inert in staging; `emit` after the attempt's seal throws
+  `released`); a factory implements an event member with one of its own or with a reference's event member
+  (re-exposed: value and `at` forwarded unchanged); anything else fails the object `broken`. An `emit(value)` is
+  immediate, no transaction work (`await self.tx(...)`, then emit), stamped `at` with this host's `Date.now()`. A
+  reference's event member has only `on(listener, ctx)`: a subscription installed at once, bound or not, until
+  `stop()`, `ctx`'s abort or the reference's release (a released reference rejects `released`, an aborted `ctx` its
+  reason). One rule: emits wait in the host's list for the event flush, a microtask the first queues; commits flush
+  synchronously, so the state published before the flush is sent first. Each binding takes the host's emit counter when
+  it is made (a hold over a link at its `bound`, a reference when it binds to an instance and shows it live) and gets
+  only later entries while it stays that binding: none while loading, failed or bound to an instance without the member,
+  nothing replayed on a new instance (its subscriptions move there), nothing for a binding made after the emit (also in
+  the same turn). The flush sends one `event` message per link and origin (`remote/`), then calls the listeners outside
+  the reentrancy fence, in entry order, then subscription order; what they emit goes into the next flush; a throwing
+  listener is reported (`listener_error`) and its subscription ends. An event member is no watchable (no derive or `on`
+  source, no state member, no followed contribution) and adds no presence entry. An older consumer gets each event
+  mapped once per emit for its version (`adapted.ts`); a removed event reaches it never. A contract without event
+  members costs nothing per binding: no event record on its references, no event nodes, shared empty name lists. A
+  subscription its holder keeps after `stop()` keeps neither its source nor its reference.
 
 Rules:
 
@@ -538,7 +699,8 @@ Rules:
   (each up to its `closeTimeout`; a throw never stops the others), the documents (readable until then) dropped, the
   derives detached, the references released, every watch on its members ended (`ended`). A new instance or attempt
   for the identity starts only after that; gets wait.
-- Calls check the method against the bound variant first (`invalid/member`), then the arguments against the provider's
+- Calls check the method against the binding first (`forbidden` for a given one not granted, else
+  `invalid/member`), then the arguments against the provider's
   current version (`invalid/member`, `invalid/args`); on one host arguments and results pass by reference.
 - **Release** rejects the calls made through the reference with `released` and aborts their handlers' contexts, on one
   host as over a link. A get needs the provider's version and fingerprint (`contract_mismatch`, `waiting`); an
@@ -569,7 +731,7 @@ references, calls, lifetimes), `02-documents.ts` (singleton and keyed documents,
 listener, retire, cancellation, release), `05-errors.ts` (invalid arguments and params, unknown members, contract mismatch, released references,
 cycles, throwing factories), `06-natives.ts` (opening in order, `not_ready`, close reasons, throwing and slow closes),
 `07-failures.ts` (transient and broken failures, backoff, dependency recovery, `readyTimeout`, the start barrier),
-`08-remote.ts` (two hosts, variants per principal over a shared store, replicas), `09-calls.ts` (calls over a link,
+`08-remote.ts` (two hosts, a tick's members per principal over a shared store, replicas), `09-calls.ts` (calls over a link,
 bytes, errors, `ctx.principal`, cancellation, release), `10-drops.ts` (a hold before any link, `ref.state`, parked
 calls, a drop and the re-hold), `11-linger-and-retry.ts` (`linger`, failed references, `ref.retry()`),
 `12-routes.ts` (addresses, host addresses, a route to an in-process worker, a guest's `ctx.get` through it),
@@ -580,12 +742,14 @@ the worker ended), `16-presence-and-activity.ts` (a viewer count from `host.refe
 supervisor watches), `17-limits-and-compression.ts` (a 500 KB snapshot compressed or not, a part past a limit, a
 compression bomb), `18-routines.ts` (a reconciling `on` with a retry, a periodic `onLive` with `sleep`) and
 `19-jobs.ts` (a shell job with a throttled state document, per-principal views of `running`, an abort and a chained
-job), and (slice 6a) `20-tables.ts` (tables, writes, pages, counts), `21-persisted-documents.ts` (documents across two
+job), `104-principal-update.ts` (a person renamed on their open links: the next call carries the new name, one under way
+keeps the old one), and (slice 6a) `20-tables.ts` (tables, writes, pages, counts), `21-persisted-documents.ts` (documents across two
 hosts on one store file), `22-migrations.ts` (`evolveTable` and an eager migration at activation),
 `23-keyed-watches.ts` (`watch(key)`, `at(key)`, the `retired` flag), `24-keyed-members.ts` (a keyed member pinned per
 key by its consumers) and `25-export-import.ts` (an archive in JSONL and an import), and (slice 7a)
 `31-parked-dependencies.ts` (a missing provider arrives: causes shown, no timers) and `32-startup.ts` (two hosts that
-would have deadlocked at startup).
+would have deadlocked at startup), and (events) `67-events.ts` (a ticking server object, two clients, a slow one's
+events dropped while its state arrives whole).
 
 ## For Chord's layers (`internal.ts`)
 
@@ -598,10 +762,11 @@ the object's `state` changed, which a new holder also reads itself; `end(error)`
 `CheckedParams`, `Caller` (principal and incarnation of a reference's maker or a hold's origin), `RefState` with `LOADING`, `LIVE`,
 `RetryWalk` and `retryWalk` (one retry's walk on this host, with its hop budget), `Serving` (what a hold placed here
 binds to, or why it waits) and
-`UnboundRequest` (what the unbound index holds). Also on `ChordHost` for `remote/`: `revoke` (a parent's `revoke` message), `compression`, `count(kind,
+`UnboundRequest` (what the unbound index holds). Also on `ChordHost` for `remote/`: `revoke` (a parent's `revoke` message), `callersReplaced` (holds' principals
+were replaced: the presence lists show them), `compression`, `count(kind,
 delta)` (the keep-alive counts), `cycle(chain, id, closing)` (the `invalid/cycle` error naming a chain by labels),
-`unplaced` (the path of remote references failed for a part past the limits) and `pathOf(Type, params, principal)`
-(placing one anew on `retry`).
+`unplaced` (the path of remote references failed for a part past the limits) and `placementOf(Type, params,
+principal)` (placing one anew on `retry`: its path and hold address from one placement).
 
 Inside the directory: `ChordHost` (types, objects by identity, facets, the batch, the backoff map, the endings new
 instances wait for, its links and the heartbeat timer, its routes and the parent path, the publication and the
@@ -627,11 +792,18 @@ included; its state is tagged: starting, idle, calling, backoff with its timer, 
 `sleep`, `NativeHandle` (one
 native: opened once, closed once, a late value closed at once; `within` bounds a close or a drain), `Backoff` (the
 windows per identity and when each ends, holding no object), `Binding` (a reference's link to its object or remote
-object: its state, the object that declared it, its per-reference watches, calls, parked calls and the waits for a
-state; released, it keeps only its name), `ParkedCalls` (a reference's queue of calls made while loading, a timer
+object: its state, the object that declared it, its per-reference watches, event taps, calls, parked calls and the
+waits for a state; released, it keeps only its name), `HostEvents` (`host.events`: the emit counter, the list waiting
+for the event flush, the flush: taps visited, links' messages sent, then listeners called), `EventNode` (a source of
+events with its taps, each a binding's counter value and delivery: an `OwnEventSource`, a `ReexposedEvents`, an older
+version's `MappedEvents`, a remote object's member), `Subscription` (an `on`'s listener until stopped),
+`ReferenceEvents` and `ReferenceEventTaps` (a reference's event members and, per member used, its subscriptions and
+re-exposing nodes tapped on the instance it points at), `ParkedCalls` (a reference's queue of calls made while loading, a timer
 each), `ReferenceState` (`ref.state`, a native source: its native watches, told of each change; derives over it
 marked), `CallContext` (a handler's or a root scope's `ctx`), `withLinkedAbortSignal` (a call's or a get's context aborted by the caller and by a long-lived signal, its
 reference's or its attempt's, linked only until it settles: `AbortSignal.any` keeps cleanup entries per call while its
-sources live before Node 24.16.0), `checkImplementation` (the variant and member check), `setUp` (runs one facet's setup),
+sources live before Node 24.16.0), `grantedImplementation` (what a remote factory's return exposes for a grant: an object on a shared, frozen, empty prototype, which a replacement gets as `current` when its provider has one), `checkImplementation` (the member
+check, a re-exposed `queries` member against its source's schemas included), `QueryFacade` (what a facade's attempt
+follows of its sources' named queries), `setUp` (runs one facet's setup),
 `resolveWatchable` (the member check, Q14), `contributionOf` (a contribution as Chord follows it, the cycle check), and `nextDelay` (the 1 s to 60 s doubling every backoff shares). Cycle checks follow the waits of activating objects with a visited set,
 linear in the waits.

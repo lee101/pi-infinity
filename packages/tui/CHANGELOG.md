@@ -2,6 +2,118 @@
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-25
+
+## [1.11.0] - 2026-12-21
+
+### Breaking Changes
+
+- `Spacer.render()` returns `readonly string[]`, one array reused across frames. Code that assigns its result to `string[]` or modifies it needs to copy it first ([#13060](https://github.com/earendil-works/pi/pull/13060))
+
+### Added
+
+- `AutocompleteItem.trigger`: leading characters of an item's `value` that only opened the completion. `Editor` removes them from the text when the item is applied, and puts them back in the lines it passes to the provider while the cursor stays in the inserted token, so completion continues there. `CombinedAutocompleteProvider` sets it on `@` file items ([#12758](https://github.com/earendil-works/pi/issues/12758))
+- Added `MarkdownTheme.resolveLink` to map link hrefs to URLs a terminal can open, and `MarkdownTheme.showLinkUrls` to print link targets next to clickable links
+
+### Changed
+
+- `@` file completion inserts selected files and directories as plain paths, without the `@`: models copied the `@` into tool paths. After a directory, the search continues inside it while the cursor stays in that path. An `@` that is part of the name stays (`@types/global.d.ts`). A path that would read as a command at the start of a prompt is written as a path: `./!date`, `"/export"` ([#12758](https://github.com/earendil-works/pi/issues/12758))
+- Markdown links whose href is not an http, https, mailto or file URL (or not resolved by `resolveLink`) now render as plain text followed by the target instead of as a dead clickable link
+- `Box` no longer calls its background function on every render to detect a changed background: it paints again after `setBgFn()` (also with the same function), `invalidate()`, or a change of children, width or padding. A background function whose output changes on its own, such as one reading the current theme, needs `invalidate()`, which pi calls on theme changes ([#13061](https://github.com/earendil-works/pi/pull/13061))
+
+### Fixed
+
+- Fixed accepting an autocomplete item while its list was stale (a key typed before the refreshed list arrived) replacing the wrong range of text: the item now replaces the token as it is, and the list closes without a change when the cursor left the token ([#12758](https://github.com/earendil-works/pi/issues/12758))
+- Fixed long transcripts pinning a core while a message streams: frames that change content now wait twice the median cost of the last five such frames (at least 16 ms, at most 100 ms), so rendering takes at most about half a core. Scrolling, selection and other view changes still render at the minimum interval. Streaming a 30 KB answer into a 4,500-entry session takes 19 s of CPU instead of 30 s ([#7730](https://github.com/earendil-works/pi/issues/7730), [#9549](https://github.com/earendil-works/pi/issues/9549), [#13053](https://github.com/earendil-works/pi/pull/13053))
+- Fixed slow cursor movement and typing in the `Editor` with a long text: every key wrapped the whole text up to four times. Cursor movement and rendering now share one layout, which wraps again only lines that changed, and rendering builds only the visible rows. In a 1,000-line prompt Up takes 0.5 ms instead of 365 ms and typing 0.8 ms instead of 92 ms ([#8029](https://github.com/earendil-works/pi/issues/8029), [#13054](https://github.com/earendil-works/pi/pull/13054))
+- Fixed `Editor` and `Input` undo history growing without bound: each undo step holds a full copy of the text, so typing into a large prompt kept adding copies. The history now keeps the last 1,000 steps. Typing 3,000 words into a 180 KB prompt holds about 200 MB instead of 580 MB ([#13059](https://github.com/earendil-works/pi/pull/13059))
+- Fixed long transcripts doing work for unchanged components on every frame: a container whose children did not change allocates nothing, a child that returns new but equal lines is compared by identity again from the next frame, and `Spacer` returns the same array. A streaming frame of a 4,500-entry session takes about 12 ms instead of 20, and peak memory while streaming drops from about 1 GB to 500-700 MB ([#13060](https://github.com/earendil-works/pi/pull/13060))
+- Fixed every `Box` building a background sample string on every frame: on a long transcript with thousands of tool rows this was about 12% of all allocation while a message streamed ([#13061](https://github.com/earendil-works/pi/pull/13061))
+- Fixed nested containers copying all their lines at every level: a plain `Container` inside another is joined once, by the outermost one. In fullscreen, a streaming frame of a long transcript copies the transcript once instead of twice ([#13064](https://github.com/earendil-works/pi/pull/13064))
+- Fixed `visibleWidth` forgetting the widths of non-ASCII lines before a frame of a long transcript came round to them again: its cache holds 4,096 lines instead of 512 ([#7196](https://github.com/earendil-works/pi/issues/7196), [#13078](https://github.com/earendil-works/pi/pull/13078))
+- Fixed fuzzy search ranking the wrong model for a model word followed by its version: `opus55`, `55opus` and `opus5` found Claude Sonnet 5.5 before Claude Opus 5.5, since the letters of "opus" were taken from "anthropic" and "claude". A query's leading run of letters or digits is now also aligned at each of its occurrences, and a swapped query (`55opus` as `opus55`) is used whenever it scores better, not only when the query does not match
+- Fixed fullscreen losing the scroll position when the terminal width changes: a `ScrollView` whose content is a `Container` keeps the text at the top in view, found by the child's place in the tree and the visible text above it, instead of keeping a row index that points at other content after rewrapping. Resizing back and forth returns to the same row ([#13255](https://github.com/earendil-works/pi/issues/13255))
+
+## [1.10.0] - 2026-12-11
+
+### Fixed
+
+- Fixed slow wrapping, truncation and overlay compositing of non-ASCII text: they ran `Intl.Segmenter` on every non-ASCII run instead of splitting characters that always stand alone, and Greek and Cyrillic now count as such. Wrapping a Cyrillic paragraph is about 8 times faster, compositing an overlay over it about 20 times ([#6665](https://github.com/earendil-works/pi/issues/6665), [#12990](https://github.com/earendil-works/pi/pull/12990) by [@petrroll](https://github.com/petrroll))
+- Fixed regular mode processing and comparing every transcript line on every frame (working indicator, typing, streaming): rows above the screen whose line did not change reuse the last frame's result, and lines are kept without their trailing reset. A frame of a 50,000-line transcript takes about 8 ms instead of 57 ms, and the renderer holds about 40 MB less ([#6665](https://github.com/earendil-works/pi/issues/6665), [#12991](https://github.com/earendil-works/pi/pull/12991) by [@petrroll](https://github.com/petrroll))
+
+## [1.9.1] - 2026-12-10
+
+### Fixed
+
+- Fixed slow `visibleWidth` on framed lines (box drawing, block elements) and other non-ASCII text such as Latin, arrows and CJK, which ran `Intl.Segmenter` on every line once the width cache overflowed and stalled resizes of long transcripts ([#12869](https://github.com/earendil-works/pi/issues/12869), [#12883](https://github.com/earendil-works/pi/pull/12883) by [@muyiyr](https://github.com/muyiyr))
+- Fixed `Markdown` parsing a streaming message's whole text on every frame: blocks that did not change keep their parsed inline text, and LaTeX block detection no longer rescans the rest of the text before every paragraph. A frame of a growing 50 KB message renders about 2.5 times faster ([#6665](https://github.com/earendil-works/pi/issues/6665))
+
+## [1.9.0] - 2026-12-09
+
+### Added
+
+- Added an optional `getPenalty` to `fuzzyFilter`, added to each match score to demote items among similar matches without hiding them ([#12926](https://github.com/earendil-works/pi/pull/12926))
+
+## [1.8.0] - 2026-12-03
+
+### Changed
+
+- `tui.editor.deleteCharBackward` and `tui.editor.deleteCharForward` now include `shift+backspace` and `shift+delete` in their defaults, replacing the `Editor`'s hard-coded handling of those keys, so `Input` deletes with them too
+
+### Fixed
+
+- Fixed the TUI rendering without colors under GNU screen when an inherited `COLORTERM` advertised truecolor: screen drops 24-bit color unless its `truecolor` option is on, so Pi now uses 256 colors there unless `PI_TRUE_COLOR=1` or `terminal.trueColor` opts in ([#10618](https://github.com/earendil-works/pi/issues/10618), fix by [@dsanchezt22](https://github.com/dsanchezt22) in [dsanchezt22/pi#2](https://github.com/dsanchezt22/pi/pull/2))
+- Fixed quoted lists losing the quote color after the bullet on each item's first line, and HTML and LaTeX blocks inside quotes using the message's default color instead of the quote color ([#12663](https://github.com/earendil-works/pi/issues/12663))
+- Fixed `Input.setValue()` keeping the old cursor position instead of moving the cursor after the new value, so text typed into a prefilled `Input` went before the prefill ([#12676](https://github.com/earendil-works/pi/issues/12676), [#12677](https://github.com/earendil-works/pi/pull/12677) by [@acmerfight](https://github.com/acmerfight))
+- Fixed `Input.setValue()` not being an undo step and not ending the current typing, kill, or yank, as `Editor.setText()` does: undo after a programmatic clear could skip the cleared value and restore older text, the next kill was appended to the previous kill ring entry, and yank-pop deleted characters of the new value
+- Fixed `Input` dropping shifted printable keys (uppercase letters, `"`, `:`) sent as xterm `modifyOtherKeys` sequences, and `decodeKittyPrintable()`/`decodePrintableKey()` returning DEL for Shift+Backspace and C1 control characters. `decodePrintableKey()` is now exported ([#12727](https://github.com/earendil-works/pi/issues/12727), [#12728](https://github.com/earendil-works/pi/pull/12728) by [@acmerfight](https://github.com/acmerfight))
+- Fixed Shift+Backspace and Shift+Delete doing nothing in `Input` with the Kitty keyboard protocol or xterm `modifyOtherKeys`, while the `Editor` deletes with them ([#12727](https://github.com/earendil-works/pi/issues/12727))
+- Fixed `@` file autocomplete passing queries that start with `-` to `fd` as options: `@-test` showed no suggestions, and `@-u` or `@--no-ignore` listed `.gitignore`d files. Also fixed suggestions such as `@src/./-config.ts` for file names starting with `-`, which `fd` 10.5 and 8.3 to 8.4 print with a `./` prefix ([#12719](https://github.com/earendil-works/pi/issues/12719), [#12720](https://github.com/earendil-works/pi/pull/12720) by [@acmerfight](https://github.com/acmerfight))
+
+## [1.7.0] - 2026-11-27
+
+### Added
+
+- Added `formatProgramResume()`, `formatProgramResumeClear()`, and `takeProgramResumeToken()` for the [Program Resume Protocol (OSC 7577)](https://www.superlogical.com/rex/docs/build/program-resume), which tells the terminal how to resume a program after the terminal restarts
+- Added protected `Editor.confirmAutocomplete()` so subclasses can apply the selected autocomplete suggestion the way `tui.select.confirm` does
+
+### Fixed
+
+- Fixed `SettingsList` hint hardcoding Enter and Esc instead of naming the configured `tui.select.confirm` and `tui.select.cancel` keys
+- Fixed Kitty images disappearing in Konsole in both regular and fullscreen mode: `allocateImageId()` now returns IDs that fit a signed 32-bit integer, which Konsole requires ([#12548](https://github.com/earendil-works/pi/issues/12548))
+- Fixed regular mode clearing the screen and scrollback whenever an appended Kitty image reached past the bottom of the screen ([#12548](https://github.com/earendil-works/pi/issues/12548))
+
+## [1.6.1] - 2026-11-25
+
+### Fixed
+
+- Fixed `Editor.addToHistory()` storing a prompt again when it was already in history; it now moves the existing entry to the most recent position ([#12279](https://github.com/earendil-works/pi/issues/12279))
+- Fixed a failed crash-log write replacing the rendered-line-width error and leaving the terminal in raw mode ([#10585](https://github.com/earendil-works/pi/issues/10585))
+- Fixed Markdown after an unclosed `$` before a number, such as `+$50`, rendering as raw text for the rest of the paragraph ([#12389](https://github.com/earendil-works/pi/issues/12389) by [@wuhaoyujerry](https://github.com/wuhaoyujerry))
+- Fixed right-click paste inserting the clipboard twice in Tabby on Windows, which pastes on right-click itself ([#12406](https://github.com/earendil-works/pi/issues/12406))
+- Fixed rendering a bare URL that runs into a multi-megabyte line exhausting the heap in terminals with OSC 8 hyperlinks: `hyperlink()` no longer links URLs longer than 8192 characters ([#12416](https://github.com/earendil-works/pi/issues/12416))
+- Fixed `StdinBuffer` rescanning the whole bracketed paste for its end marker on every chunk, which made large pastes take time quadratic in their size ([#12224](https://github.com/earendil-works/pi/issues/12224))
+
+## [1.6.0] - 2026-11-20
+
+### Breaking Changes
+
+- `Component.render()` now returns `readonly string[]`, and `Container.render()` returns the same cached array while its children are unchanged, like `Text`, `Markdown`, and `Box` already did. Code that modifies render output in place, including `super.render()` in a `Container` subclass, must copy it first ([#9549](https://github.com/earendil-works/pi/issues/9549))
+
+### Added
+
+- Added `TUI.setSuspendSignalHandler()`, which sets a handler called when the process receives `SIGTSTP` while the TUI owns the terminal, from `start()` until `stop()`. The `SIGTSTP` listener is removed on `stop()`, so a child that owns the terminal afterwards is suspended normally ([#12283](https://github.com/earendil-works/pi/pull/12283) by [@haoqixu](https://github.com/haoqixu))
+
+### Fixed
+
+- Fixed fullscreen Kitty images disappearing after a full redraw such as a window resize. Clearing the screen made Kitty free the cached image data that the redraw then tried to reuse ([#12010](https://github.com/earendil-works/pi/issues/12010))
+- Fixed text after a multi-row inline image in Markdown drawing over the image when the image's rows were joined with hard line breaks ([#12017](https://github.com/earendil-works/pi/issues/12017))
+- Fixed Kitty and iTerm2 images covering overlays drawn over them. An image that an overlay overlaps by row and column is now removed while the overlay is open and drawn again when it closes. Images beside an overlay, such as a sidebar, stay visible ([#11584](https://github.com/earendil-works/pi/issues/11584))
+- Fixed fullscreen scrolling re-rendering the whole transcript on every wheel event and key press, which saturated a CPU core in long sessions; scroll frames now reuse the previous output ([#9549](https://github.com/earendil-works/pi/issues/9549))
+- Fixed containers copying every rendered line on every frame, and sped up column slicing for ASCII and other text without combining characters ([#9549](https://github.com/earendil-works/pi/issues/9549))
+- Fixed Enter on an autocomplete menu submitting the prompt when the completed text started with `/`, such as a Tab path menu for an absolute path (`look at /tmp/fi`) or a slash command argument (`/open /tm`). Enter now submits only from the slash command name menu ([#12309](https://github.com/earendil-works/pi/issues/12309), [#12312](https://github.com/earendil-works/pi/pull/12312) by [@acmerfight](https://github.com/acmerfight))
+- Fixed `SettingsList` with `enableSearch` moving the selection back to the first entry when Left, Right, Home or End moved the cursor in the search field without changing the query ([#12245](https://github.com/earendil-works/pi/issues/12245))
+
 ## [1.5.2] - 2026-11-10
 
 ## [1.5.1] - 2026-11-09

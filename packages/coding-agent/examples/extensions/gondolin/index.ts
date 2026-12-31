@@ -52,10 +52,6 @@ type TextToolResult<TDetails> = {
 	details: TDetails | undefined;
 };
 
-function stripAtPrefix(value: string): string {
-	return value.startsWith("@") ? value.slice(1) : value;
-}
-
 function toPosix(value: string): string {
 	return value.split(path.sep).join(path.posix.sep);
 }
@@ -72,7 +68,7 @@ function hostPathToGuest(localCwd: string, hostPath: string): string {
 }
 
 function toGuestPath(localCwd: string, inputPath: string): string {
-	const trimmed = stripAtPrefix(inputPath.trim());
+	const trimmed = inputPath.trim();
 	if (!trimmed) return GUEST_WORKSPACE;
 	if (path.isAbsolute(trimmed)) {
 		if (isInsideHostPath(localCwd, trimmed)) return hostPathToGuest(localCwd, trimmed);
@@ -169,14 +165,11 @@ async function walkGuestFiles(
 	return walkDirectory(root, "");
 }
 
+// Like the built-in find and grep: a pattern with '/' is relative to the search root, one without
+// '/' matches file names at any depth.
 function matchesToolGlob(relativePath: string, pattern: string): boolean {
-	const normalizedPattern = toPosix(pattern);
-	if (normalizedPattern.includes("/")) {
-		return (
-			path.posix.matchesGlob(relativePath, normalizedPattern) ||
-			path.posix.matchesGlob(relativePath, `**/${normalizedPattern}`)
-		);
-	}
+	const normalizedPattern = toPosix(pattern).replace(/^(?:\.\/)+/, "");
+	if (normalizedPattern.includes("/")) return path.posix.matchesGlob(relativePath, normalizedPattern);
 	return path.posix.matchesGlob(path.posix.basename(relativePath), normalizedPattern);
 }
 

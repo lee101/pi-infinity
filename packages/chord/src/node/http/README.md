@@ -15,7 +15,7 @@ dependency of `@earendil-works/chord`, imported only here. Exported as `@earendi
 const http = createHttp(server, {
 	listen: { host: "127.0.0.1", port: 8788 },     // Chord's own listener; port 0 picks one; none: no listener
 	links: { path: "/chord", options: (request, principal) => ({ limits, maxPayload }),     // or a value
-		opened: (request, principal) => () => linkClosed() },       // called per accepted link; its return at its close
+		opened: (request, principal, close) => () => linkClosed() },   // per accepted link; `close()` ends it; its return at its close
 	closeTimeout: 30_000,
 	onError: (error) => log(error),                 // HttpError
 }, ctx);
@@ -109,9 +109,10 @@ await http.close(ctx);   // before host.close
   object it calls acts as its handler is written: a local helper calling remote types runs them as the host. A socket
   handler's scope lasts until its socket closes.
 - **`HttpRequest`:** `method`, `path` (dot segments resolved), `params`, `query`, `headers` (Web `Headers`), `origin`,
-  `provenance`, `nonce` (fresh for every response), `remoteAddress` (the peer's address as the listener knows it, a
-  relay's for a relayed request, none through `fetch` without a connection: for limits per client, never an
-  identity), `json(limit?)` (1 MiB; malformed 400, too large 413),
+  `provenance`, `framer` (the origin allowed to frame its page, a relay's shell, as admission took it; a route with a
+  CSP of its own names it in `frame-ancestors`), `nonce` (fresh for every response), `remoteAddress` (the peer's
+  address as the listener knows it, a relay's for a relayed request, none through `fetch` without a connection: for
+  limits per client, never an identity), `json(limit?)` (1 MiB; malformed 400, too large 413),
   `body(limit?)` (chunks, 413 past the limit; a body cut short, by a disconnect or a broken stream, is a 400: a prefix
   never parses as the whole). An `HttpFailure` escaping a route answers its status. Chord's listener drains a body
   nobody read after the response up to 64 KiB, else closes the connection.
@@ -148,7 +149,9 @@ await http.close(ctx);   // before host.close
   terminated 15 s later without an answer. A client gone while its upgrade authenticates aborts that work.
 - **Links:** `links.path` upgrades to `host.accept(webSocketLink(socket), { principal, limits })` with what
   `links.options` gives that socket (`maxPayload`: 1 MiB by default); a client that stops reading is cut off once more
-  than 4 MiB beyond the frame being sent waits.
+  than 4 MiB beyond the frame being sent waits. `links.opened(request, principal, close)` hears each accepted link; `close()`
+  terminates that link at once, as a revocation does (an app closing the links of a credential it revoked), and what
+  the hook returns is called when the link closes.
 - **Revocation:** when a router change removes the host, the relay or the socket handler a link or socket came through,
   it is terminated at once and its scope sealed (no close handshake a peer could ignore). Identity is the handler's: a
   writable contribution changing only its hosts keeps its own sockets. An upgrade is checked again against the current

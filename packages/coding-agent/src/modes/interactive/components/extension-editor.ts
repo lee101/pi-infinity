@@ -1,6 +1,6 @@
 /**
  * Multi-line editor component for extensions.
- * Supports Ctrl+G for external editor.
+ * Supports the app.editor.external keybinding for an external editor.
  */
 
 import {
@@ -14,7 +14,7 @@ import {
 	type TUI,
 } from "@earendil-works/pi-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
-import { editInExternalEditor } from "../external-editor.ts";
+import { editInExternalEditor, stopForExternalEditor } from "../external-editor.ts";
 import { getEditorTheme, theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint } from "./keybinding-hints.ts";
@@ -93,7 +93,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 
 		// Add hint
 		const hint =
-			keyHint("tui.select.confirm", "submit") +
+			keyHint("tui.input.submit", "submit") +
 			"  " +
 			keyHint("tui.input.newLine", "newline") +
 			"  " +
@@ -127,8 +127,8 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 
 	private async handleOpenExternalEditor(): Promise<void> {
 		const content = this.editor.getText();
-		this.tui.stop();
 		try {
+			stopForExternalEditor(this.tui);
 			const result = await editInExternalEditor({
 				command: this.externalEditorCommand,
 				content,

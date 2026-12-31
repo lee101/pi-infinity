@@ -27,8 +27,10 @@ import type {
 import { findGitPaths } from "./footer-data-provider.ts";
 import {
 	DefaultPackageManager,
+	type PackageCommandOutput,
 	type PackageInstallFailure,
 	type PathMetadata,
+	type ProgressCallback,
 	type ResolvedResource,
 } from "./package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
@@ -265,12 +267,15 @@ export function loadProjectContextFiles(options: {
 	const resolvedAgentDir = resolvePath(options.agentDir);
 
 	const contextFiles: Array<{ path: string; content: string }> = [];
-	const seenPaths = new Set<string>();
+	// Keyed by real path and platform casing: the agent dir can name an ancestor's
+	// file through a symlink or, on Windows, in different casing (`C:\Temp\demo`
+	// vs `C:\Temp\Demo`), and the same file must be injected only once.
+	const seenPathKeys = new Set<string>();
 
 	const globalContext = loadContextFileFromDir(resolvedAgentDir);
 	if (globalContext) {
 		contextFiles.push(globalContext);
-		seenPaths.add(globalContext.path);
+		seenPathKeys.add(getResourcePathKey(globalContext.path));
 	}
 
 	const ancestorContextFiles: Array<{ path: string; content: string }> = [];
@@ -286,9 +291,12 @@ export function loadProjectContextFiles(options: {
 			shadowedContextFile !== undefined &&
 			contextFile !== null &&
 			pathsEqual(join(canonicalizePath(currentDir), basename(contextFile.path)), shadowedContextFile);
-		if (contextFile && !isShadowed && !seenPaths.has(contextFile.path)) {
-			ancestorContextFiles.unshift(contextFile);
-			seenPaths.add(contextFile.path);
+		if (contextFile && !isShadowed) {
+			const pathKey = getResourcePathKey(contextFile.path);
+			if (!seenPathKeys.has(pathKey)) {
+				ancestorContextFiles.unshift(contextFile);
+				seenPathKeys.add(pathKey);
+			}
 		}
 
 		const parentDir = dirname(currentDir);
@@ -306,6 +314,10 @@ export interface DefaultResourceLoaderOptions {
 	agentDir: string;
 	settingsManager?: SettingsManager;
 	eventBus?: EventBus;
+	/** Where git and npm output goes when packages are installed or refreshed. Default `inherit`. */
+	packageCommandOutput?: PackageCommandOutput;
+	/** Called when packages are installed or refreshed, e.g. to show `Installing npm:foo...`. */
+	onPackageProgress?: ProgressCallback;
 	additionalExtensionPaths?: string[];
 	additionalSkillPaths?: string[];
 	additionalPromptTemplatePaths?: string[];
@@ -413,7 +425,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 			agentDir: this.agentDir,
 			settingsManager: this.settingsManager,
 			builtinExtensions: [...this.builtinExtensions.keys()],
+			commandOutput: options.packageCommandOutput,
 		});
+		this.packageManager.setProgressCallback(options.onPackageProgress);
 		this.additionalExtensionPaths = options.additionalExtensionPaths ?? [];
 		this.additionalSkillPaths = options.additionalSkillPaths ?? [];
 		this.additionalPromptTemplatePaths = options.additionalPromptTemplatePaths ?? [];
@@ -748,7 +762,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	private resolveExtensionLoadPath(path: string): string {
-		return isSyntheticPath(path) ? path : resolvePath(path, this.cwd, { normalizeUnicodeSpaces: true });
+		return isSyntheticPath(path) ? path : resolvePath(path, this.cwd);
 	}
 
 	private getExtensionPathKey(path: string): string {

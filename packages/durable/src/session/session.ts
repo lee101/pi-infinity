@@ -12,7 +12,7 @@ import {
 	resolveAddress,
 } from "../documents.ts";
 import { ReadOnlySession, SessionFailed, StorageRequestError } from "../errors.ts";
-import { idFromNumber } from "../ids.ts";
+import { type Identity, identityProblem, idFromNumber } from "../ids.ts";
 import { hostTimers, type Timers } from "../timers.ts";
 import type {
 	CommitChange,
@@ -248,6 +248,7 @@ export class SessionImpl implements Session {
 	readonly #commitListeners = new Set<GuardedObserver<CommitPublication>>();
 	/** The Session's own listeners, such as its scheduler's: they keep memory in step with storage, so a throw fails it. */
 	readonly #internalListeners = new Set<(publication: ObservedCommit, context: Context) => void>();
+	readonly #noteListeners = new Set<(notes: readonly unknown[], context: Context) => void>();
 	readonly #closeListeners = new Set<() => void>();
 	readonly #host: TransactionHost;
 	/** The record cache under the guard, which the writer applies each batch to at its publication. */
@@ -801,6 +802,7 @@ export class SessionImpl implements Session {
 						const end = closeEnds(this.#failure).observer;
 						for (const observer of observers) observer.end(end);
 						this.#internalListeners.clear();
+						this.#noteListeners.clear();
 						this.#documents.clear();
 						this.#idleDocuments.clear();
 						this.#attachedDocuments.clear();
@@ -919,6 +921,18 @@ export class SessionImpl implements Session {
 		this.assertUsable();
 		this.#internalListeners.add(listener);
 		return () => this.#internalListeners.delete(listener);
+	}
+
+	/**
+	 * Internal: follow what stored commits noted (`Transaction.note()`), for the Harness. A listener is called at the
+	 * commit's publication, once memory adopted it and before its telemetry events, host dispatch, and own observers, so
+	 * a microtask it queues runs before every host observer of the commit and every wait the commit resolves. It runs no
+	 * host code itself.
+	 */
+	followNotes(listener: (notes: readonly unknown[], context: Context) => void): () => void {
+		this.assertUsable();
+		this.#noteListeners.add(listener);
+		return () => this.#noteListeners.delete(listener);
 	}
 
 	/**
@@ -1178,6 +1192,8 @@ export class SessionImpl implements Session {
 			return { kind: "adoption", error };
 		}
 		this.#indexTaskDocuments(tx, writes, documents, seq);
+		const notes = tx.notes();
+		if (notes !== undefined) for (const listener of [...this.#noteListeners]) listener(notes, context);
 		const failure = this.#publish(seq, writes, documents, context);
 		if (taken.length > 0) this.#release(taken);
 		for (const document of documents.stored) this.#touchDocument(addressId(document.record));
@@ -1917,7 +1933,8 @@ type FailureLatch = {
  * The Session's Storage behind its failure guard; every component of the Session reads and writes through it. Before a
  * call, a failed Session gets `SessionFailed` without reaching the backend. A call that throws fails the Session and
  * rethrows the backend's error, unless it is a `StorageRequestError` or a read whose caller's context was aborted:
- * neither says the Storage is broken.
+ * neither says the Storage is broken. A read of an identity no backend can keep is refused as such before the backend,
+ * where it could match another record or fail the Session; a document key is made well-formed first, as stored.
  * `close()` always reaches the backend, so a failed Session still closes it.
  */
 class GuardedStorage implements Storage {
@@ -2019,7 +2036,10 @@ class GuardedStorage implements Storage {
 		cursor: Cursor | undefined,
 		context: Context,
 	): Promise<Page<TaskRecord<JsonValue, JsonValue, JsonValue>, Cursor>> {
-		return this.#call(context, () => this.#storage.scanTasks(query, limit, cursor, context));
+		return this.#call(context, () => {
+			checkReadIdentity("Task kind", query.kind);
+			return this.#storage.scanTasks(query, limit, cursor, context);
+		});
 	}
 
 	submission(id: SubmissionId, context: Context): Promise<SubmissionRecord | undefined> {
@@ -2040,11 +2060,21 @@ class GuardedStorage implements Storage {
 		requestId: string,
 		context: Context,
 	): Promise<SubmissionRecord | undefined> {
-		return this.#call(context, () => this.#storage.submissionByRequest(conversationId, requestId, context));
+		return this.#call(context, () => {
+			checkReadIdentity("Request ID", requestId);
+			return this.#storage.submissionByRequest(conversationId, requestId, context);
+		});
 	}
 
 	findDocument(address: DocumentAddress, at: DocumentPoint, context: Context): Promise<DocumentRecord | undefined> {
-		return this.#call(context, () => this.#storage.findDocument(address, at, context));
+		return this.#call(context, () => {
+			checkReadIdentity("Document kind", address.kind);
+			if (address.key === undefined) return this.#storage.findDocument(address, at, context);
+			// The key as `resolveAddress` stores it.
+			const key = address.key.toWellFormed();
+			checkReadIdentity("Document key", key);
+			return this.#storage.findDocument(key === address.key ? address : { ...address, key }, at, context);
+		});
 	}
 
 	document(id: DocumentId, at: DocumentPoint, context: Context): Promise<StoredDocument | undefined> {
@@ -2057,7 +2087,10 @@ class GuardedStorage implements Storage {
 		cursor: Cursor | undefined,
 		context: Context,
 	): Promise<Page<DocumentRecord, Cursor>> {
-		return this.#call(context, () => this.#storage.scanDocuments(query, limit, cursor, context));
+		return this.#call(context, () => {
+			checkReadIdentity("Document kind", query.kind);
+			return this.#storage.scanDocuments(query, limit, cursor, context);
+		});
 	}
 
 	/**
@@ -2102,4 +2135,11 @@ class GuardedStorage implements Storage {
 		const failure = this.#latch.failure;
 		if (failure !== undefined) throw new SessionFailed(failure.error);
 	}
+}
+
+/** Refuses a read of an identity no backend can keep (`identityProblem`): an invalid request, failing that read only. */
+function checkReadIdentity(what: Identity, value: string | undefined): void {
+	if (value === undefined) return;
+	const problem = identityProblem(what, value);
+	if (problem !== undefined) throw new StorageRequestError(problem);
 }

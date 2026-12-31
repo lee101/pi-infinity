@@ -3,12 +3,12 @@
 // keyed by the project's address (`keyed: Project`) and in table rows with a `host(Project)` column. The store finds
 // them by address, so they travel with the project: `exportHostData` writes them as a store archive next to the
 // worker's own store, `importHostData` brings them back (here as a copy under another address) and `deleteHostData`
-// removes them. The app kit's `exportData`, `importData` and `deleteData` do these steps for every worker address.
+// removes them.
 // Run from packages/chord:
 //   node --conditions=source --experimental-strip-types test/examples/66-host-data.ts
 import { BACKGROUND_CONTEXT as context } from "../../src/context/index.ts";
 import { arr, hostKind, local, method, obj, str } from "../../src/contracts/index.ts";
-import { defineState } from "../../src/documents/index.ts";
+import { defineDocument } from "../../src/documents/index.ts";
 import { createHost, defineFacet, type Host } from "../../src/host/index.ts";
 import { openNodeSqliteDatabase } from "../../src/sqlite/node.ts";
 import {
@@ -27,7 +27,7 @@ import {
 const Project = hostKind("project", { id: str() });
 
 // 1. On the server: one document per project, keyed by its address, and its labels as rows of a host(Project) column.
-const Meta = defineState("example.meta", {
+const Meta = defineDocument("example.meta", {
 	schema: obj({ title: str() }),
 	version: 1,
 	initial: () => ({ title: "" }),
@@ -52,7 +52,7 @@ const Projects = local("example.projects", {
 
 const serverFacet = defineFacet((h) =>
 	h.serve(Projects, (_, self) => {
-		const meta = self.state(Meta);
+		const meta = self.document(Meta);
 		const labels = self.table(Labels);
 		return {
 			describe: async ({ id, title, labels: names }, ctx) => {

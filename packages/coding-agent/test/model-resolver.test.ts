@@ -14,12 +14,11 @@ import {
 	type ModelReferenceRequest,
 	resolveCliModel,
 	resolveModelReference,
-	resolveModelScope,
 	resolveModelScopeWithDiagnostics,
 } from "../src/core/model-resolver.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createInMemoryModelRegistry, createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 import { createTestResourceLoader } from "./utilities.ts";
 
 // Mock models for testing
@@ -80,8 +79,9 @@ const mockOpenRouterModels: Model<"anthropic-messages">[] = [
 
 const allModels = [...mockModels, ...mockOpenRouterModels];
 
-function referenceModel(provider: string, id: string): Model<Api> {
+function referenceModel(provider: string, id: string, rank?: number): Model<Api> {
 	return {
+		rank,
 		id,
 		name: id,
 		api: "openai-completions",
@@ -117,6 +117,10 @@ const referenceCatalog = [
 	referenceModel("gw-b", "zz:free"),
 	// URL-derived provider id containing "/" (#11394)
 	referenceModel("llama=http://host:10800", "unsloth/qwen-gguf:BF16"),
+	// llama.cpp's entries for one preset: the preset, its model file from the cache, and its draft.
+	referenceModel("llama.cpp", "qwen3.8-27b"),
+	referenceModel("llama.cpp", "unsloth/Qwen3.8-27B-GGUF:Q4_K_M", 2),
+	referenceModel("llama.cpp", "z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M", 3),
 ];
 
 type ReferenceExpected =
@@ -309,6 +313,13 @@ const referenceCases: ReferenceCase[] = [
 		expected: { model: "openai/gpt-4o" },
 	},
 	{ name: "explicit provider never leaves the provider", text: "gpt-4o", provider: "gw-a", expected: "not-found" },
+	// Reverse ID order alone would pick the draft (z-lab/...).
+	{ name: "fuzzy matches prefer the lowest rank", text: "qwen3.8", expected: { model: "llama.cpp/qwen3.8-27b" } },
+	{
+		name: "rank orders fuzzy matches inside an explicit provider",
+		text: "llama.cpp/27b",
+		expected: { model: "llama.cpp/qwen3.8-27b" },
+	},
 ];
 
 function modelRef(m: Model<Api>): string {
@@ -375,23 +386,6 @@ describe("resolveModelScopeWithDiagnostics", () => {
 				},
 			]);
 			expect(warn).not.toHaveBeenCalled();
-		} finally {
-			warn.mockRestore();
-		}
-	});
-
-	test("resolveModelScope preserves CLI warning output", async () => {
-		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-		try {
-			const registry = {
-				getAvailable: () => allModels,
-			} as unknown as Parameters<typeof resolveModelScope>[1];
-
-			const scopedModels = await resolveModelScope(["missing"], registry);
-
-			expect(scopedModels).toEqual([]);
-			expect(warn).toHaveBeenCalledOnce();
-			expect(warn.mock.calls[0][0]).toContain('Warning: No models match pattern "missing"');
 		} finally {
 			warn.mockRestore();
 		}
@@ -698,8 +692,8 @@ describe("resolveCliModel", () => {
 
 describe("default model selection", () => {
 	test("openai defaults track current models", () => {
-		expect(defaultModelPerProvider.openai).toBe("gpt-6.1-sol");
-		expect(defaultModelPerProvider["openai-codex"]).toBe("gpt-6.1-sol");
+		expect(defaultModelPerProvider.openai).toBe("gpt-6.2-sol");
+		expect(defaultModelPerProvider["openai-codex"]).toBe("gpt-6.2-sol");
 	});
 
 	test("zai, minimax, cerebras, and ant-ling defaults track current models", () => {
@@ -708,7 +702,7 @@ describe("default model selection", () => {
 		expect(defaultModelPerProvider.minimax).toBe("MiniMax-M3");
 		expect(defaultModelPerProvider["minimax-cn"]).toBe("MiniMax-M3");
 		expect(defaultModelPerProvider.cerebras).toBe("gpt-oss-120b");
-		expect(defaultModelPerProvider["ant-ling"]).toBe("Ring-2.6-1T");
+		expect(defaultModelPerProvider["ant-ling"]).toBe("Ling-3.1-flash");
 	});
 
 	test("built-in chat providers have defaults in their generated catalogs", () => {
@@ -743,6 +737,144 @@ describe("default model selection", () => {
 		expect(defaultModelPerProvider["qwen-token-plan-individual-cn"]).toBe("qwen3.8-max");
 	});
 
+	async function gatewayRuntime(credentials: AuthStorage) {
+		const runtime = getModelRuntime(await createInMemoryModelRegistry(credentials));
+		// Ignore other providers configured by the developer's environment.
+		const snapshot = runtime.getAvailableSnapshot.bind(runtime);
+		vi.spyOn(runtime, "getAvailableSnapshot").mockImplementation(() =>
+			snapshot().filter((entry) => entry.provider === "gateway"),
+		);
+		return runtime;
+	}
+
+	test("keeps Copilot available when registration rebuilds a recommendation overlay", async () => {
+		const id = "github-copilot";
+		const recommended = getBuiltinModels(id).find((model) => model.id !== defaultModelPerProvider[id])!;
+		const credentials = AuthStorage.inMemory();
+		await credentials.modify(id, async () => ({
+			type: "oauth",
+			access: "test-token",
+			refresh: "test-refresh",
+			expires: Date.now() + 60_000,
+			availableModelIds: [recommended.id],
+		}));
+		const runtime = getModelRuntime(await createInMemoryModelRegistry(credentials));
+		const snapshot = runtime.getAvailableSnapshot.bind(runtime);
+		vi.spyOn(runtime, "getAvailableSnapshot").mockImplementation(() =>
+			snapshot().filter((model) => model.provider === id),
+		);
+		const refresh = vi.spyOn(runtime, "refresh");
+		runtime.registerProvider(id, { getDefaultModelId: () => recommended.id });
+		const overlay = runtime.getProvider(id);
+		const registration = refresh.mock.results[0].value;
+		// If selection rechecks credentials, let registration recompose the provider first.
+		const getAvailable = runtime.getAvailable.bind(runtime);
+		const availability = vi.spyOn(runtime, "getAvailable").mockImplementation(async (...args) => {
+			await registration;
+			return getAvailable(...args);
+		});
+		const result = await findInitialModel({ modelRuntime: runtime, scopedModels: [], isContinuing: false });
+		await registration;
+		expect(runtime.getProvider(id)).not.toBe(overlay);
+		expect(result.model?.id).toBe(recommended.id);
+		expect(availability).not.toHaveBeenCalled();
+		await runtime.dispose();
+	});
+
+	test.each(["restricted", "allowed"])(
+		"checks the %s recommendation against the credential-filtered snapshot",
+		async (recommended) => {
+			const credentials = AuthStorage.inMemory({ gateway: { type: "api_key", key: "limited" } });
+			const runtime = await gatewayRuntime(credentials);
+			const models = ["first", "restricted", "allowed"].map((id) => ({ ...mockModels[0], provider: "gateway", id }));
+			runtime.registerNativeProvider({
+				...runtime.getProvider("openai")!,
+				id: "gateway",
+				getModels: () => models,
+				refreshModels: undefined,
+				getDefaultModelId: () => recommended,
+				filterModels: (catalog, credential) =>
+					credential?.type === "api_key" && credential.key === "limited"
+						? catalog.filter((model) => model.id !== "restricted")
+						: catalog,
+			});
+			await runtime.refresh({ allowNetwork: false });
+			const result = await findInitialModel({ modelRuntime: runtime, scopedModels: [], isContinuing: false });
+			expect(result.model?.id).toBe(recommended === "restricted" ? "first" : "allowed");
+			await runtime.dispose();
+		},
+	);
+
+	test.each([
+		{ recommended: "account", expected: "account" },
+		{ recommended: "missing", expected: defaultModelPerProvider.openai },
+		{ recommended: undefined, expected: defaultModelPerProvider.openai },
+	])(
+		"prefers an available recommendation over the built-in default: $recommended",
+		async ({ recommended, expected }) => {
+			const models = ["first", defaultModelPerProvider.openai!, "account"].map((id) => ({
+				...mockModels[0],
+				provider: "openai",
+				id,
+			}));
+			const modelRuntime = {
+				getAvailableSnapshot: () => models,
+				getProvider: () => ({ getDefaultModelId: () => recommended }),
+			} as unknown as Parameters<typeof findInitialModel>[0]["modelRuntime"];
+			const result = await findInitialModel({ modelRuntime, scopedModels: [], isContinuing: false });
+			expect(result.model?.id).toBe(expected);
+			expect(result.fallbackMessage).toBeUndefined();
+		},
+	);
+
+	test.each([true, false])("silently ignores a throwing getter (built-in available: %s)", async (builtin) => {
+		const provider = {
+			id: "openai",
+			getDefaultModelId: () => {
+				throw new Error("private provider details");
+			},
+		};
+		const fallback = {
+			...mockModels[0],
+			provider: provider.id,
+			id: builtin ? defaultModelPerProvider.openai! : "usable",
+		};
+		const modelRuntime = {
+			getAvailableSnapshot: () => (builtin ? [{ ...fallback, id: "first" }, fallback] : [fallback]),
+			getProvider: (id: string) => (id === provider.id ? provider : undefined),
+		} as unknown as Parameters<typeof findInitialModel>[0]["modelRuntime"];
+		const result = await findInitialModel({ modelRuntime, scopedModels: [], isContinuing: false });
+		expect(result.model).toBe(fallback);
+		expect(result.fallbackMessage).toBeUndefined();
+	});
+
+	test("uses a custom extension’s current recommendation without refreshing its catalog", async () => {
+		const runtime = await gatewayRuntime(AuthStorage.inMemory());
+		let recommended = "second";
+		runtime.registerProvider("gateway", {
+			api: "openai-completions",
+			baseUrl: "https://gateway.example/v1",
+			apiKey: "test-key",
+			models: ["first", "second"].map((id) => ({
+				...mockModels[0],
+				id,
+				provider: "gateway",
+				api: "openai-completions" as const,
+			})),
+			getDefaultModelId: () => recommended,
+		});
+		await runtime.refresh({ allowNetwork: false });
+		const refresh = vi.spyOn(runtime, "refresh");
+		const options = { modelRuntime: runtime, scopedModels: [], isContinuing: false };
+		expect((await findInitialModel(options)).model?.id).toBe("second");
+		const saved = await findInitialModel({ ...options, defaultProvider: "gateway", defaultModelId: "first" });
+		expect(saved.model?.id).toBe("first");
+		recommended = "unavailable";
+		expect((await findInitialModel(options)).model?.id).toBe("first");
+		expect(refresh).not.toHaveBeenCalled();
+		await runtime.dispose();
+	});
+
 	test("findInitialModel selects ai-gateway default when available", async () => {
 		const aiGatewayModel: Model<"anthropic-messages"> = {
 			id: "anthropic/claude-opus-4-6",
@@ -759,6 +891,7 @@ describe("default model selection", () => {
 
 		const registry = {
 			getAvailableSnapshot: () => [aiGatewayModel],
+			getProvider: () => undefined,
 		} as unknown as Parameters<typeof findInitialModel>[0]["modelRuntime"];
 
 		const result = await findInitialModel({
@@ -796,6 +929,7 @@ describe("default model selection", () => {
 					: undefined,
 			hasConfiguredAuth: (provider: string) => provider === "spark-two",
 			getAvailableSnapshot: () => [localDeepSeekModel],
+			getProvider: () => undefined,
 		} as unknown as Parameters<typeof findInitialModel>[0]["modelRuntime"];
 
 		const result = await findInitialModel({
@@ -812,7 +946,7 @@ describe("default model selection", () => {
 
 	describe("persisted default model scoping", () => {
 		const tempDirs: string[] = [];
-		const sonnet = getModel("anthropic", "claude-sonnet-4-5")!;
+		const sonnet = getModel("anthropic", "claude-sonnet-4-6")!;
 		const opus = getModel("anthropic", "claude-opus-4-8")!;
 
 		afterEach(() => {

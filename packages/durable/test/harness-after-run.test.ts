@@ -1,7 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Draft } from "@earendil-works/chord/delta";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import {
@@ -11,6 +10,7 @@ import {
 	defineExtension,
 	defineTask,
 	defineTool,
+	type EntryId,
 	type EntryRecord,
 	type GenerationHooks,
 	GenerationTask,
@@ -19,7 +19,6 @@ import {
 	hookTask,
 	InboxDoc,
 	LiveDoc,
-	type LiveState,
 	MemoryStorage,
 	type RunSummary,
 	type Storage,
@@ -298,7 +297,7 @@ describe("afterRun", () => {
 		);
 		// The task admits its result for the model in its own commit.
 		state.admit = (handle, tx) =>
-			handle.submit(tx, {
+			handle.admit(tx, {
 				type: "write",
 				entry: { kind: "test.result", model: [{ role: "user", content: "tests passed", timestamp: 1 }] },
 			});
@@ -378,7 +377,11 @@ describe("afterRun", () => {
 		setup.registry.install(
 			defineExtension({
 				name: "again",
-				hooks: [hook(GenerationTask, { onYield: async () => (++yields <= 2 ? { continue: "again" } : undefined) })],
+				hooks: [
+					hook(GenerationTask, {
+						onYield: async () => (++yields <= 2 ? { kind: "continue", continue: "again" } : undefined),
+					}),
+				],
 			}),
 		);
 		setup.faux.setResponses([fauxAssistantMessage("1"), fauxAssistantMessage("2"), fauxAssistantMessage("3")]);
@@ -409,7 +412,7 @@ describe("afterRun", () => {
 						onYield: async () => {
 							if (second.asked.length > 0) return undefined;
 							await root2!.submit({ type: "input", content: "steer", whenBusy: "steer" }, context);
-							return { continue: "again" };
+							return { kind: "continue", continue: "again" };
 						},
 					}),
 				],
@@ -714,7 +717,7 @@ describe("afterRun", () => {
 					}),
 				],
 				hooks: [
-					hook(CompactionTask, { beforeCompact: async () => ({ summary: "earlier work" }) }),
+					hook(CompactionTask, { beforeCompact: async () => ({ kind: "summary", summary: "earlier work" }) }),
 					hook(GenerationTask, {
 						afterRun: async (run, api, ctx) => {
 							const page = await api.entries(
@@ -835,7 +838,7 @@ describe("afterRun", () => {
 			}),
 		);
 		state.admit = (handle, tx) =>
-			handle.submit(tx, { type: "input", content: "fix the tests", requestId: "fix-1", whenBusy: "followUp" });
+			handle.admit(tx, { type: "input", content: "fix the tests", requestId: "fix-1", whenBusy: "followUp" });
 		setup.faux.setResponses([fauxAssistantMessage("done"), fauxAssistantMessage("fixed")]);
 		const { harness, root } = await openChat(new MemoryStorage(), setup);
 		await (await root.submit({ type: "input", content: "go" }, context)).wait(context);
@@ -872,7 +875,7 @@ describe("afterRun", () => {
 			first: user.id,
 		});
 		expect(state.asked).toEqual([]);
-		await harness.commit((tx) => root.submit(tx, { type: "continue" }), context);
+		await harness.commit((tx) => root.admit(tx, { type: "continue" }), context);
 		await root.waitForIdle(context);
 		const answer = kindOf(await allEntries(root), "pi.assistant").at(-1)!;
 		expect(state.asked).toEqual([{ reason: "answer", first: user.id, answer: answer.id, last: answer.id }]);
@@ -1117,7 +1120,9 @@ describe("afterRun", () => {
 						},
 					}),
 				],
-				hooks: [hook(CompactionTask, { beforeCompact: async () => ({ summary: "earlier work" }) })],
+				hooks: [
+					hook(CompactionTask, { beforeCompact: async () => ({ kind: "summary", summary: "earlier work" }) }),
+				],
 			}),
 		);
 		setup.faux.setResponses([call("handoff", "a")]);
@@ -1168,7 +1173,9 @@ describe("afterRun", () => {
 		opened = await openKillable(path, setup);
 		const stored = (await opened.harness.snapshot(LiveDoc, opened.root.id, context))!;
 		expect(stored.generation).toBeUndefined();
-		expect(stored.run?.afterRun).toEqual({});
+		expect(stored.run?.afterRun).toEqual({
+			summary: { reason: "answer", first: expect.any(Number), answer: expect.any(Number), last: expect.any(Number) },
+		});
 		expect(textOf(kindOf(await allEntries(opened.root), "pi.assistant")[0]!.model![0])).toBe("x".repeat(40));
 		opened.harness.resume();
 		await eventually(() => state.asked.length === 2);
@@ -1183,24 +1190,31 @@ describe("afterRun", () => {
 });
 
 describe("endRun", () => {
-	const tx = { settleSubmission: () => {} } as unknown as Tx;
-
 	// #11141
-	it("leaves a run it does not own alone, and ends an answered run without a failure", () => {
-		const live = {
-			run: { taskId: 1 as TaskId, inputs: [], turns: 0, afterRun: { tasks: [5 as TaskId] } },
-		} as unknown as Draft<LiveState>;
-		endRun(tx, live, 2 as TaskId, { status: "unanswered", reason: "faulted" });
-		expect(live.run?.afterRun).toEqual({ tasks: [5] });
-		endRun(tx, live, 1 as TaskId, { status: "unanswered", reason: "aborted" });
-		expect(live.run).toBeUndefined();
-		expect(live.runFailure).toBeUndefined();
+	it("leaves a run it does not own alone, and ends an answered run without a failure", async () => {
+		const { harness, root } = await openChat(new MemoryStorage(), chatSetup());
+		await harness.commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, root.id);
+			live.run = { taskId: 1 as TaskId, inputs: [], turns: 0, afterRun: { tasks: [5 as TaskId] } };
+			await endRun(tx, live, root.id, 2 as TaskId, { status: "unanswered", reason: "faulted" });
+			expect(live.run?.afterRun).toEqual({ tasks: [5] });
+			const answer = 7 as EntryId;
+			await endRun(tx, live, root.id, 1 as TaskId, { status: "done", reason: "answer", answer, last: answer });
+			expect(live.run).toBeUndefined();
+			expect(live.runFailure).toBeUndefined();
+		}, context);
+		await harness.close(context);
 	});
 
 	// #11141
-	it("copies a failed run's first entry into runFailure", () => {
-		const live = { run: { taskId: 1 as TaskId, inputs: [], turns: 0, first: 7 } } as unknown as Draft<LiveState>;
-		endRun(tx, live, 1 as TaskId, { status: "unanswered", reason: "model_error" });
-		expect(live.runFailure).toMatchObject({ reason: "model_error", first: 7 });
+	it("copies a failed run's first entry into runFailure", async () => {
+		const { harness, root } = await openChat(new MemoryStorage(), chatSetup());
+		await harness.commit(async (tx) => {
+			const live = await tx.doc(LiveDoc, root.id);
+			live.run = { taskId: 1 as TaskId, inputs: [], turns: 0, first: 7 as EntryId };
+			await endRun(tx, live, root.id, 1 as TaskId, { status: "unanswered", reason: "model_error" });
+			expect(live.runFailure).toMatchObject({ reason: "model_error", first: 7 });
+		}, context);
+		await harness.close(context);
 	});
 });

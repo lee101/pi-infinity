@@ -1,5 +1,5 @@
 //! What differs between operating systems: error names, positional reads, temporary directories, opening readers,
-//! and starting and killing commands. Each implementation follows what Node (libuv) does on that system.
+//! and starting and killing commands (`spawn`, `Child`, `Group`). Each implementation follows what Node (libuv) does on that system.
 
 #[cfg(unix)]
 mod unix;
@@ -11,13 +11,40 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 
-/// How a string command runs: the shell, its arguments before the command, and whether the command goes to its
-/// stdin instead of its arguments (legacy WSL `bash.exe`).
+/// Where and with which environment a program starts.
+pub struct Launch<'a> {
+    pub cwd: &'a str,
+    pub env: &'a serde_json::Map<String, serde_json::Value>,
+    pub inherit_env: bool,
+}
+
+/// A started program's stdin: empty, or a pipe the daemon writes.
+pub enum Input {
+    Null,
+    Pipe,
+}
+
+/// How a string command runs: the shell, its arguments before the command, and how the command reaches it.
 pub struct ShellConfig {
     pub program: String,
     pub args: Vec<String>,
-    pub command_on_stdin: bool,
+    pub transport: CommandTransport,
 }
+
+/// How a string command reaches the shell, as Node's `ShellConfig.commandTransport`.
+// Only Windows shells use `Stdin` and `Env`; `exec` handles every variant on every system.
+#[cfg_attr(unix, allow(dead_code))]
+pub enum CommandTransport {
+    /// After `args`.
+    Argv,
+    /// On stdin (legacy WSL `bash.exe`).
+    Stdin,
+    /// In the environment variable `SHELL_COMMAND_ENV_VAR` (bash on Windows, see `sys::windows`).
+    Env,
+}
+
+/// The environment variable that carries the command under `CommandTransport::Env`.
+pub const SHELL_COMMAND_ENV_VAR: &str = "PI_BASH_COMMAND";
 
 /// How Node opens files: `r`, `writeFile` (`w`), `appendFile` (`a`), and `r+` for truncate and fsync.
 #[derive(Clone, Copy)]

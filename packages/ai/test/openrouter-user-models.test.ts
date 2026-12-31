@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RefreshModelsContext } from "../src/models.ts";
-import { personalizeOpenRouterCatalog } from "../src/providers/openrouter.ts";
 import type { OpenRouterModel } from "../src/providers/openrouter-api.ts";
+import { personalizeOpenRouterCatalog } from "../src/providers/openrouter-user-models.ts";
 import type { AnyModel, ClassifierModel, ImageModel, Model } from "../src/types.ts";
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -21,11 +21,11 @@ function chatModel(id: string): Model<"openai-completions"> {
 	};
 }
 
-const imageModel: ImageModel<"openrouter-images"> = {
+const imageModel: ImageModel<"openrouter-chat-images"> = {
 	type: "image",
 	id: "image",
 	name: "image",
-	api: "openrouter-images",
+	api: "openrouter-chat-images",
 	provider: "openrouter",
 	baseUrl: "https://openrouter.ai/api/v1",
 	input: ["text"],

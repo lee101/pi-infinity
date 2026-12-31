@@ -13,6 +13,7 @@ import type { ApiCompatDefaults, ChatModel, ProviderContext, ProviderDefinition 
 import { mergeThinking } from "./define.ts";
 import { applyClaudeFamilyRules } from "./families/anthropic.ts";
 import { applyDeepSeekCompatRules, applyDeepSeekFamilyRules } from "./families/deepseek.ts";
+import { applyGoogleFamilyRules } from "./families/google.ts";
 import { applyOpenAiFamilyRules } from "./families/openai.ts";
 import { getEffortThinkingLevelMap } from "./reasoning.ts";
 import type { CatalogSources } from "./sources/index.ts";
@@ -141,8 +142,9 @@ export function buildCatalog(
 			applyDeepSeekCompatRules(model);
 			applyModelsDevEffort(model, ctx.modelsDevSource(model));
 			applyOpenAiFamilyRules(model);
-			applyClaudeFamilyRules(model);
+			applyClaudeFamilyRules(model, ctx);
 			applyDeepSeekFamilyRules(model);
+			applyGoogleFamilyRules(model);
 		}
 		for (const model of chat) definition.finalize?.(model, ctx);
 		for (const model of chat) {

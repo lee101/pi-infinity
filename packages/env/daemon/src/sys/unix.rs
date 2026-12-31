@@ -1,6 +1,6 @@
 //! Linux, macOS and Android.
 
-use super::{OpenMode, ShellConfig, path_exists};
+use super::{CommandTransport, Input, Launch, OpenMode, ShellConfig, path_exists};
 use crate::errors::Failure;
 use serde_json::{Map, Value};
 use std::ffi::{CString, OsStr};
@@ -9,7 +9,8 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, Command, ExitStatus, Stdio};
+pub use std::process::Child;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// libuv's name for an OS error.
@@ -85,6 +86,31 @@ pub fn tmpdir() -> String {
     path
 }
 
+/// macOS's per-user temporary folder (`confstr(_CS_DARWIN_USER_TEMP_DIR)`), private to the user and short whatever
+/// `TMPDIR` says; `None` when the system can't say it.
+#[cfg(target_os = "macos")]
+pub fn user_temp() -> Option<String> {
+    let mut buffer = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `buffer` is writable for its length, which confstr gets; it writes at most that, NUL included.
+    let length = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    // 0: no value; more than the buffer: cut short (no such folder path fits PATH_MAX).
+    if length == 0 || length > buffer.len() {
+        return None;
+    }
+    buffer.truncate(length - 1);
+    let mut path = String::from_utf8(buffer).ok()?;
+    if path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    path.starts_with('/').then_some(path)
+}
+
 pub fn home() -> String {
     std::env::var("HOME").unwrap_or_default()
 }
@@ -135,6 +161,15 @@ pub fn open(path: &str, mode: OpenMode) -> io::Result<File> {
         OpenMode::ReadWrite => options.read(true).write(true),
     };
     options.open(path)
+}
+
+/// A directory opened to flush its names: read-only, as POSIX opens one. `O_DIRECTORY` refuses anything else at the
+/// open itself (`ENOTDIR`): without it a FIFO would block the open until a writer came.
+pub fn open_directory(path: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(path)
 }
 
 pub fn realpath(path: &str) -> io::Result<String> {
@@ -196,43 +231,54 @@ pub fn read_pipe(mut pipe: impl Pipe, stop: &AtomicBool, mut on_data: impl FnMut
     }
 }
 
-/// A pipe a writer thread can poll, so that it stops when the program settles.
-pub trait WritePipe: io::Write + std::os::fd::AsRawFd {}
-impl<T: io::Write + std::os::fd::AsRawFd> WritePipe for T {}
+/// The daemon's end of a pipe a writer thread writes, made nonblocking once, so a write can stop when the program
+/// settles.
+pub struct PipeWriter<P>(P);
 
-/// Write all of `bytes`, waiting while the program does not read; false once the pipe is closed or `stop` is set
-/// (looked at every 100 ms, also while the write waits).
-pub fn write_pipe(pipe: &mut impl WritePipe, mut bytes: &[u8], stop: &AtomicBool) -> bool {
-    let fd = pipe.as_raw_fd();
-    // SAFETY: fcntl on a descriptor this thread owns; only the daemon's end of the pipe becomes nonblocking.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-    }
-    while !bytes.is_empty() {
-        if stop.load(Ordering::SeqCst) {
-            return false;
-        }
-        match pipe.write(bytes) {
-            Ok(0) => return false,
-            Ok(written) => bytes = &bytes[written..],
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let mut poll = libc::pollfd {
-                    fd,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                // SAFETY: one valid pollfd.
-                let ready = unsafe { libc::poll(&mut poll, 1, 100) };
-                if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    return false;
-                }
+impl<P: io::Write + std::os::fd::AsRawFd> PipeWriter<P> {
+    /// Make `pipe` nonblocking; only the daemon's end of it, not the program's.
+    pub fn new(pipe: P) -> io::Result<PipeWriter<P>> {
+        let fd = pipe.as_raw_fd();
+        // SAFETY: fcntl on a descriptor `pipe` owns.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(io::Error::last_os_error());
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return false,
         }
+        Ok(PipeWriter(pipe))
     }
-    true
+
+    /// Write all of `bytes`, waiting while the program does not read; false once the pipe is closed or `stop` is set
+    /// (looked at every 100 ms, also while the write waits).
+    pub fn write_all(&mut self, mut bytes: &[u8], stop: &AtomicBool) -> bool {
+        let fd = self.0.as_raw_fd();
+        while !bytes.is_empty() {
+            if stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            match self.0.write(bytes) {
+                Ok(0) => return false,
+                Ok(written) => bytes = &bytes[written..],
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let mut poll = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: one valid pollfd.
+                    let ready = unsafe { libc::poll(&mut poll, 1, 100) };
+                    if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+                    {
+                        return false;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    }
 }
 
 /// The program an argv command runs; `Command` searches `PATH` like `execvp`, as libuv does.
@@ -267,7 +313,7 @@ pub fn shell_config(shell_path: Option<&str>) -> Result<ShellConfig, Failure> {
     let shell = |program: &str| ShellConfig {
         program: program.into(),
         args: vec!["-c".into()],
-        command_on_stdin: false,
+        transport: CommandTransport::Argv,
     };
     if let Some(configured) = shell_path {
         if path_exists(configured) {
@@ -318,7 +364,42 @@ pub fn configure(
     }
 }
 
-pub fn after_spawn(_child: &Child) {}
+/// Start `program` with piped stdout and stderr, as libuv starts commands (`configure`), with its group (`Group`): a
+/// session of its own. It inherits only its fd 0–2: the standard library opens every other descriptor close-on-exec.
+pub fn spawn(
+    program: &str,
+    args: &[String],
+    launch: &Launch,
+    stdin: Input,
+) -> io::Result<(Child, Group)> {
+    let mut command = Command::new(program);
+    command
+        .current_dir(launch.cwd)
+        .stdin(match stdin {
+            Input::Null => Stdio::null(),
+            Input::Pipe => Stdio::piped(),
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure(&mut command, args, launch.env, launch.inherit_env);
+    let child = command.spawn()?;
+    let group = group(&child);
+    Ok((child, group))
+}
+
+/// Start `program` outside every group of the daemon's, for a process that outlives it (a kept terminal's holder): a
+/// session of its own (`configure`), so neither the daemon's exit nor its killing of what it started reaches it. Its
+/// stdin and stdout are pipes, its stderr the null device; it runs in `/`, which is never removed.
+pub fn spawn_detached(program: &str, args: &[String]) -> io::Result<Child> {
+    let mut command = Command::new(program);
+    command
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure(&mut command, args, &Map::new(), true);
+    command.spawn()
+}
 
 /// Run `on_signal` with the signal on its own thread when `SIGTERM`, `SIGINT` or `SIGHUP` arrives, instead of dying
 /// at once. Call before starting any other thread: threads inherit the blocked signals, so only this one receives
@@ -343,7 +424,10 @@ pub fn on_exit_signal(on_signal: impl FnOnce(i32) + Send + 'static) {
     });
 }
 
-/// Kill the command's process group, or the process if the group is gone.
+/// Kill the command's session: its process group (or the process if the group is gone), then every other group in the
+/// session. Commands start in a session of their own (`setsid`), and a shell with job control puts each background job
+/// in a group of its own, so a terminal's `sleep 9 &` is reached too; only what left the session (`setsid`) is not.
+/// Call it only while `pid` is not reaped: until then it names no other process, and no other session has its id.
 pub fn kill_tree(pid: u32) {
     let pid = pid as i32;
     // SAFETY: plain signal delivery.
@@ -352,46 +436,136 @@ pub fn kill_tree(pid: u32) {
             libc::kill(pid, libc::SIGKILL);
         }
     }
+    // A member may fork while the others are killed: again until none is found, or only the same ones (killed, not
+    // reaped yet).
+    let mut last = Vec::new();
+    for _ in 0..8 {
+        let members = session_members(pid);
+        if members.is_empty() || members == last {
+            return;
+        }
+        for member in &members {
+            kill_member(*member, pid);
+        }
+        last = members;
+    }
 }
 
-/// The process group of a `process` program: what the program started there is killed once it exits.
+/// Kills `member` if it is still of session `sid` when the signal goes: a pid found earlier may name another process
+/// since. On Linux a pidfd (`pidfd_open`, Linux 5.3) holds the process while it is checked; without one (an older
+/// kernel, Android, whose seccomp may forbid the call, macOS) the check is made right before the signal, a window of a
+/// few instructions.
+fn kill_member(member: i32, sid: i32) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: plain system calls on a descriptor this function owns and closes.
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, member, 0) as libc::c_int;
+        if fd >= 0 {
+            // The descriptor names the process `member` named when it was opened: if that one exited and the pid was
+            // reused before the check, the signal goes to the gone process and does nothing.
+            if libc::getsid(member) == sid {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd,
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                );
+            }
+            libc::close(fd);
+            return;
+        }
+    }
+    // SAFETY: plain process queries and signal delivery.
+    unsafe {
+        if libc::getsid(member) == sid {
+            libc::kill(member, libc::SIGKILL);
+        }
+    }
+}
+
+/// The processes of session `sid`, by their session id.
+fn session_members(sid: i32) -> Vec<i32> {
+    // SAFETY: `getsid` only reads; a process gone meanwhile answers -1.
+    let mut members: Vec<i32> = all_pids()
+        .into_iter()
+        .filter(|&pid| pid > 0 && unsafe { libc::getsid(pid) } == sid)
+        .collect();
+    members.sort_unstable();
+    members
+}
+
+/// Every process id this user may see: `/proc` on Linux and Android.
+#[cfg(not(target_vendor = "apple"))]
+fn all_pids() -> Vec<i32> {
+    std::fs::read_dir("/proc")
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every process id this user may see: the kernel's list on macOS.
+#[cfg(target_vendor = "apple")]
+fn all_pids() -> Vec<i32> {
+    // SAFETY: a null buffer asks for the count; then a buffer of that many (and room for a few new ones) is filled.
+    unsafe {
+        let count = libc::proc_listallpids(std::ptr::null_mut(), 0);
+        if count <= 0 {
+            return Vec::new();
+        }
+        let mut pids = vec![0i32; count as usize + 64];
+        let bytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
+        let filled = libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes);
+        pids.truncate(filled.max(0) as usize);
+        pids
+    }
+}
+
+/// The process group (and session) of an `exec` command, a `process` program or a terminal's program.
 pub struct Group {
     pid: u32,
 }
 
-/// The group of a program just started; `configure` already made it a process group of its own.
-pub fn group(child: &Child) -> io::Result<Group> {
-    Ok(Group { pid: child.id() })
+/// The group of a program just started in a session of its own (`configure`, or a terminal's start).
+pub fn group(child: &Child) -> Group {
+    Group { pid: child.id() }
 }
 
 impl Group {
-    /// Wait until the program has exited, leaving it unreaped: its pid, which is the group's id, names no other
-    /// process until it is reaped.
-    pub fn wait_for_exit(&self, child: &mut Child) -> io::Result<()> {
-        loop {
-            // SAFETY: a zeroed siginfo_t for waitid to fill; WNOWAIT leaves the program unreaped.
-            let waited = unsafe {
-                let mut info: libc::siginfo_t = std::mem::zeroed();
-                libc::waitid(
-                    libc::P_PID,
-                    child.id() as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if waited == 0 {
-                return Ok(());
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
-
-    /// Kill what is left in the group, the program too if it still runs.
+    /// Kill what is left in the group, the program too if it still runs. Only while the program is not reaped: until
+    /// then its pid names no other process.
     pub fn end(&self) {
         kill_tree(self.pid);
+    }
+
+    /// Let go of the group, leaving what is left in it running: nothing holds it here.
+    pub fn release(self) {}
+}
+
+/// Wait until `child` has exited, leaving it unreaped: its pid, which is its group's id, names no other process until it
+/// is reaped.
+pub fn wait_for_exit(child: &mut Child) -> io::Result<()> {
+    loop {
+        // SAFETY: a zeroed siginfo_t for waitid to fill; WNOWAIT leaves the program unreaped.
+        let waited = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if waited == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
@@ -442,7 +616,7 @@ mod tests {
             true,
         );
         let mut child = command.spawn().unwrap();
-        let group = group(&child).unwrap();
+        let group = group(&child);
         let mut stdout = String::new();
         child
             .stdout
@@ -451,7 +625,7 @@ mod tests {
             .read_to_string(&mut stdout)
             .unwrap();
         let sleeper: i32 = stdout.trim().parse().unwrap();
-        group.wait_for_exit(&mut child).unwrap();
+        wait_for_exit(&mut child).unwrap();
         group.end();
         assert!(child.wait().unwrap().success());
         // The killed sleeper is an orphan; it is gone once init has reaped it.
@@ -462,5 +636,47 @@ mod tests {
         }
         // SAFETY: as above.
         assert_ne!(unsafe { libc::kill(sleeper, 0) }, 0);
+    }
+
+    #[test]
+    fn killing_a_session_kills_its_jobs_in_groups_of_their_own() {
+        // A shell with job control, as a terminal's is: its background job gets a process group of its own (bash: a
+        // POSIX `sh` may not do job control without a terminal).
+        let mut command = Command::new("bash");
+        command.stdout(Stdio::piped());
+        let script = "set -m; sleep 30 </dev/null >/dev/null 2>&1 & echo $!; wait";
+        configure(
+            &mut command,
+            &["-c".to_string(), script.to_string()],
+            &Map::new(),
+            true,
+        );
+        let mut child = command.spawn().unwrap();
+        let mut line = Vec::new();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut byte = [0u8; 1];
+        while stdout.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
+            line.push(byte[0]);
+        }
+        let job: i32 = String::from_utf8(line).unwrap().trim().parse().unwrap();
+        // SAFETY: plain process queries.
+        assert_ne!(
+            unsafe { libc::getpgid(job) },
+            child.id() as i32,
+            "the job has a group of its own"
+        );
+        kill_tree(child.id());
+        let _ = child.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(job, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: as above.
+        assert_ne!(
+            unsafe { libc::kill(job, 0) },
+            0,
+            "the job ended with its session"
+        );
     }
 }

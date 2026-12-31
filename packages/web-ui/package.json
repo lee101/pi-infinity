@@ -1,6 +1,6 @@
 {
 	"name": "@earendil-works/pi-web-ui",
-	"version": "1.5.2",
+	"version": "1.12.0",
 	"description": "Reusable web UI components for AI chat interfaces powered by @earendil-works/pi-ai",
 	"type": "module",
 	"main": "dist/index.js",
@@ -18,9 +18,9 @@
 	},
 	"dependencies": {
 		"@lmstudio/sdk": "1.5.0",
-		"@earendil-works/pi-ai": "1.5.2",
-		"@earendil-works/pi-tui": "1.5.2",
-		"@earendil-works/pi-schema": "1.5.2",
+		"@earendil-works/pi-ai": "1.12.0",
+		"@earendil-works/pi-tui": "1.12.0",
+		"@earendil-works/pi-schema": "1.12.0",
 		"docx-preview": "0.3.7",
 		"highlight.js": "11.12.0",
 		"jszip": "3.10.2",

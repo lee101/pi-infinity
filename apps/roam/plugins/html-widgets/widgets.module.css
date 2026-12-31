@@ -1,0 +1,83 @@
+/*
+ * The HTML widgets plugin's parts: the view (the widget's frame, which fills the pane), the question before a file is
+ * saved, the make form, and a send in the transcript (the widget's chip and version over its value). Elanor's tokens only. The frame has no background of its
+ * own: a widget that sets none is drawn on the browser's default for its colour scheme, as it would be on its own.
+ */
+
+.view {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-block-size: 0;
+	min-inline-size: 0;
+}
+
+.frame {
+	display: block;
+	inline-size: 100%;
+	border: 0;
+}
+
+.fill {
+	flex: 1;
+	block-size: 100%;
+	min-block-size: 0;
+}
+
+/* A refused version's words: the view has no inset of its own around them. */
+.refused {
+	padding: var(--semantic-dimension-space-padding-small);
+}
+
+/* The file asked about: the whole name, wrapped, never cut (its end is its kind), then its size. */
+.download {
+	display: flex;
+	flex-direction: column;
+	margin: 0;
+}
+
+.downloadName {
+	color: var(--semantic-color-text-primary);
+	font: var(--semantic-typography-ui-primary);
+	overflow-wrap: anywhere;
+}
+
+.downloadSize {
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+}
+
+.make {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.send {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	min-inline-size: 0;
+}
+
+.sendFrom {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-x-small);
+}
+
+.sendVersion {
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+}
+
+/* Code at the transcript's code size (a step's words), not the browser's monospace default. */
+.sendValue {
+	margin: 0;
+	overflow-x: auto;
+	font: var(--semantic-typography-ui-secondary);
+	font-family: var(--semantic-font-family-code);
+	-webkit-user-select: text;
+	user-select: text;
+}

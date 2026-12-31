@@ -55,6 +55,8 @@ import type {
 	TypedEntry,
 	WakeReason,
 } from "../types.ts";
+import type { WithdrawnInput } from "./inbox.ts";
+import type { RunFailureReason } from "./live.ts";
 import type { TaskGraph, TaskGraphWatch } from "./task-graph.ts";
 import type { UsageState } from "./usage.ts";
 import type { ConversationView, ConversationWindow } from "./view.ts";
@@ -97,7 +99,14 @@ export type SubmissionDraft = {
 			 * answered and waits for its `afterRun` tasks is still busy, and such an input queues and starts the next run.
 			 */
 			readonly whenIdle?: "reject";
-			/** Place the input as this entry; default `pi.user` without data. The kind must not start with `pi.`. */
+			/**
+			 * What `Conversation.abort()` and abort cascades do with the input while it is queued: `withdraw` (default)
+			 * settles it `unanswered` with reason `aborted`; `keep` leaves it queued, as a failed run leaves its queue under
+			 * `afterFailedRun: "keep"`, so the next input places it and that run answers it. For input its sender cannot
+			 * take back, such as another agent's message. `Submission.abort()` withdraws it either way.
+			 */
+			readonly onAbort?: "withdraw" | "keep";
+			/** Place the input as this entry; default `pi.user` without data. `pi.` kinds are reserved for pi core. */
 			readonly entry?: InputEntry;
 	  }
 	| {
@@ -154,6 +163,15 @@ export type AnyTask = {
 	};
 };
 
+/** What `Conversation.abort()` did besides marking tasks. */
+export type ConversationAbortResult = {
+	/**
+	 * The queued inputs it withdrew in its commit, settled `unanswered` with reason `aborted`: the conversation's and those
+	 * of the other conversations it reached, each conversation's in ID order. A host can hand them back to their senders.
+	 */
+	readonly withdrawn: readonly WithdrawnInput[];
+};
+
 /** Options of `Conversation.abort()`. */
 export type ConversationAbortOptions = {
 	/**
@@ -168,18 +186,18 @@ export type ConversationAbortOptions = {
 export type HooksOf<K> = K extends Task<infer _I, infer _S, infer _R, infer H> ? H : never;
 
 /**
- * Invocation-bound conversation operations for tasks and tools. Rejects after the invocation ends. `submit` takes any
- * submission, in both forms of `Conversation.submit()`: a subagent's conversation is an ordinary one, so a tool may also
- * continue it, and a task may admit a submission in the same commit as its own writes (`runtime.commit()`); entries
- * the admission appends there carry the task's `byTaskId`. The transaction form also rejects once the invocation is
- * aborted.
+ * Invocation-bound conversation operations for tasks and tools. Rejects after the invocation ends. `submit` and `admit`
+ * take any submission, as `Conversation.submit()` and `Conversation.admit()`: a subagent's conversation is an ordinary
+ * one, so a tool may also continue it, and a task may admit a submission in the same commit as its own writes
+ * (`runtime.commit()`); entries the admission appends there carry the task's `byTaskId`. `admit` also rejects once the
+ * invocation is aborted.
  */
 export interface ConversationHandle {
 	readonly id: ConversationId;
 	submit(submission: SubmissionDraft, context: Context): Promise<Submission>;
-	submit(tx: Tx, submission: SubmissionDraft): Promise<SubmissionId>;
+	admit(tx: Tx, submission: SubmissionDraft): Promise<SubmissionId>;
 	/** `Conversation.abort()`: withdraw queued inputs, abort the ordinary ownership scope, and wait until it is idle. */
-	abort(context: Context, options?: ConversationAbortOptions): Promise<void>;
+	abort(context: Context, options?: ConversationAbortOptions): Promise<ConversationAbortResult>;
 	/** Resolve when the conversation's ordinary ownership scope has no live non-background task. */
 	waitForIdle(context: Context): Promise<void>;
 }
@@ -223,9 +241,8 @@ export type ToolExecutionResult<TDetails extends JsonValue = JsonValue> = {
 	/** Spend of the execution itself, such as a model call; stored on the result and in `pi.usage.tools`. */
 	readonly usage?: Usage;
 	readonly control?: ToolControl;
-	/** A result is no park (`ToolPark`). */
-	readonly sleep?: never;
-	readonly wait?: never;
+	/** A result is no park (`ToolPark`): only parks have a `kind`. */
+	readonly kind?: never;
 };
 
 /**
@@ -243,37 +260,47 @@ export type NestedToolExecutionResult = {
 	 * blocked, interrupted, aborted); `diagnostics` say what went wrong.
 	 */
 	readonly structuredOutput?: JsonValue;
+	/** The tool ran and declares `structuredOutputSchema`: `structuredOutput` is its value, not its output. */
+	readonly structured?: true;
 	readonly isError: boolean;
 	readonly details?: JsonValue;
 	readonly diagnostics: readonly ToolDiagnostic[];
 	readonly usage?: Usage;
 	/** Execution time of the attempt that produced the result; absent when it never executed. */
 	readonly durationMs?: number;
+	/**
+	 * What the call acted on, as its tool's `subject()` says from the call's final arguments, for a caller that lists its
+	 * calls (code mode's `details.calls`). Absent when the tool declares none; when the call never reached intent (the tool
+	 * was unavailable, its arguments invalid, a hook blocked it); when the tool no longer resolved after intent or the
+	 * last abort attempt skipped the hooks; for a result synthesized for a faulted or orphaned task; and when the subject
+	 * was dropped (too long, not strict JSON, or a throw: a `subject_dropped` warning says why).
+	 */
+	readonly subject?: JsonObject;
 };
 
 /**
- * What `execute()` returns instead of a result to park the call (spec suspendable §4): `sleep` until `until`, for
- * `signals`, or both; or `wait` for tasks the call's task owns. The call holds no invocation meanwhile, then runs
- * `execute()` again with the same arguments, `api.wake` saying why, and `api.checkpoint` set to `checkpoint`.
+ * What `execute()` returns instead of a result to park the call (spec suspendable §4): kind `sleep` until `until`, for
+ * `signals`, or both; or kind `wait` for tasks the call's task owns (`on`). The call holds no invocation meanwhile,
+ * then runs `execute()` again with the same arguments, `api.wake` saying why, and `api.checkpoint` set to `checkpoint`.
  */
 export type ToolPark<C extends JsonValue = JsonValue> = NoResultFields &
 	(
 		| {
-				readonly sleep: {
-					readonly checkpoint?: C;
-					readonly until?: number;
-					readonly signals?: readonly SignalKey<unknown>[];
-				};
-				readonly wait?: never;
+				readonly kind: "sleep";
+				readonly checkpoint?: C;
+				readonly until?: number;
+				readonly signals?: readonly SignalKey<unknown>[];
 		  }
 		| {
-				readonly wait: { readonly checkpoint?: C; readonly on: readonly TaskId[]; readonly policy: JoinPolicy };
-				readonly sleep?: never;
+				readonly kind: "wait";
+				readonly checkpoint?: C;
+				readonly on: readonly TaskId[];
+				readonly policy: JoinPolicy;
 		  }
 	);
 
 /** A park carries no result field, so code reading a result's fields reads none from a park. */
-type NoResultFields = { readonly [K in Exclude<keyof ToolExecutionResult, "sleep" | "wait">]?: never };
+type NoResultFields = { readonly [K in Exclude<keyof ToolExecutionResult, "kind">]?: never };
 
 /** Whether the tools of one round run at once or one after another in call order. */
 export type ToolExecutionMode = "parallel" | "sequential";
@@ -291,6 +318,11 @@ export interface ToolExecutionApi<TDetails extends JsonValue = JsonValue, C exte
 	readonly taskId: TaskId;
 	readonly conversationId: ConversationId;
 	readonly callId: string;
+	/**
+	 * Who made this call: the model, or another tool through `executeTool()`. No program reads the `structuredOutput` of
+	 * a model's call, so a tool can skip costly work for its value there, never the value itself.
+	 */
+	readonly caller: "model" | "tools";
 	/** Why this run started after a park; undefined on a fresh call, and in `cancel`. */
 	readonly wake: WakeReason | undefined;
 	/** What the call last parked with; undefined on a fresh call or after a park without one. */
@@ -313,7 +345,8 @@ export interface ToolExecutionApi<TDetails extends JsonValue = JsonValue, C exte
 	/**
 	 * The tail this call's output keeps and the pace of its progress commits, for `ShellExecOptions.window`; `undefined`
 	 * when the tool keeps the head of its output, which cannot accept skips. A wrapper that replaces `output` and
-	 * transforms text must also replace this with `undefined`, so skipped text cannot bypass its transform.
+	 * transforms text must also replace this with `undefined`, so neither skipped text nor the complete output a tool
+	 * reads back from a file (`bash` does for programs) bypasses its transform.
 	 */
 	readonly outputWindow: ShellOutputWindow | undefined;
 	/**
@@ -377,22 +410,32 @@ export interface ToolExecutionApi<TDetails extends JsonValue = JsonValue, C exte
 	 * call is aborted, or when the Harness closes.
 	 *
 	 * Awaiting a nested call holds this call's invocation for as long as it takes, also while it is parked; a tool that
-	 * starts calls with `wait: false` and parks on their tasks (`{ wait: { on } }`) lets the Session go idle instead.
+	 * starts calls with `wait: false` and parks on their tasks (`{ kind: "wait", on }`) lets the Session go idle instead.
+	 *
+	 * `namespace`: the call names a tool of this namespace (`<namespace>__<tool>`) that may still arrive, as code mode
+	 * calls a pending namespace's tools. The name resolves among the namespace's tools, the one of that exact name, else
+	 * the only one that differs from it only in case and punctuation; the call runs, and hooks see it, under the tool's
+	 * name. While the namespace is pending (`ToolNamespace.pending`) and the tool is missing, the call parks until a
+	 * registry change brings it, a minute at most from its first wait; then it fails `tool_unavailable`, saying whether
+	 * the namespace is still connecting or has no such tool.
 	 */
 	executeTool(
 		name: string,
 		args: JsonObject,
 		context: Context,
-		options?: { readonly key?: string; readonly progress?: boolean; readonly wait?: true },
+		options?: NestedCallOptions & { readonly wait?: true },
 	): Promise<NestedToolExecutionResult>;
 	/** As above, but returns once the nested call is started or found, with a handle to its result. */
 	executeTool(
 		name: string,
 		args: JsonObject,
 		context: Context,
-		options: { readonly key?: string; readonly progress?: boolean; readonly wait: false },
+		options: NestedCallOptions & { readonly wait: false },
 	): Promise<NestedToolCall>;
 }
+
+/** Options of `executeTool()` besides `wait`. */
+export type NestedCallOptions = { readonly key?: string; readonly progress?: boolean; readonly namespace?: string };
 
 /** A nested call started without waiting for it (`executeTool()` with `wait: false`). */
 export type NestedToolCall = {
@@ -416,11 +459,25 @@ type IsAny<T> = boolean extends (T extends never ? true : false) ? true : false;
  * `parameters` (any JSON Schema object; see {@link ToolArgs}), which the Harness validates them against before
  * `execute()`; `defineTool()` infers both generics.
  */
+/**
+ * What a nested call that completed without error came to, as its tool's `subject()` reads it: its result's
+ * `structuredOutput` and `details` (the last `details()` value where the result gave none).
+ */
+export type ToolOutcome<TDetails extends JsonValue = JsonValue> = {
+	readonly structuredOutput: JsonValue | undefined;
+	readonly details: TDetails | undefined;
+};
+
 export type ToolRegistration<
 	TParameters extends object = object,
 	TDetails extends JsonValue = JsonValue,
 	C extends JsonValue = JsonValue,
 > = Tool<TParameters> & {
+	/**
+	 * The tool's own code-mode namespace, over its extension's: an extension whose tools fall into several namespaces
+	 * (one per MCP server) declares each with its tools.
+	 */
+	readonly namespace?: ToolNamespace;
 	/** Whether an interrupted execution may rerun on recovery. Default `unsafe`. */
 	readonly replay?: "safe" | "unsafe";
 	/** Default: the settings' `toolExecution`. One sequential call makes its whole round sequential. */
@@ -436,6 +493,19 @@ export type ToolRegistration<
 	 * output, success or error, as `NestedToolExecutionResult.structuredOutput` describes.
 	 */
 	readonly structuredOutputSchema?: object;
+	/**
+	 * What a call of this tool acts on, for a caller that lists its nested calls (code mode's `details.calls`), kept whole
+	 * where the arguments are cut for display: a small object from the call's recorded final arguments (after
+	 * `prepareArguments`, validation and `beforeTool`, as stored, whatever `execute` later does to the object it gets),
+	 * such as the path a file tool acts on, and, for a call that completed without error, its `outcome`: what came of it
+	 * (a terminal the call opened, a thing it made), which no argument names. Pure and fast: called when a nested call that reached intent settles, whatever
+	 * its ending, never for a model-issued call; once per settling attempt, so again when an abort wins before the result's
+	 * commit or a crash cuts the attempt off. Only the committed result keeps a value, and a stored result is never
+	 * computed again. Its compact JSON may have at most 1,024 characters (every listed call of a script keeps it, and a
+	 * script's calls are not bounded in number): a longer subject, a value that is not strict JSON, or a throw is dropped,
+	 * never cut, with a `subject_dropped` warning in the nested result and a report (`HarnessOptions.onReport`).
+	 */
+	subject?(args: ToolArgs<TParameters>, outcome?: ToolOutcome<TDetails>): JsonObject;
 	/**
 	 * Who may call the tool: the model, other tools through `executeTool()`, or both (default). A code mode tool is
 	 * `["model"]`, so scripts cannot start scripts; tools behind code mode, such as MCP tools, can be `["tools"]`, so the
@@ -481,6 +551,10 @@ export type PromptInput<Tool extends ToolRegistration = ToolRegistration> = {
 
 /** One system prompt section; the agent's sections render in order before each request. */
 export type PromptSection<Tool extends ToolRegistration = ToolRegistration> = {
+	/**
+	 * Names the section, unique in its extension; `instructions` is reserved. A tagged section's key matches
+	 * `^[a-z][a-z0-9_-]*$` (it is the tag); an untagged one's is any non-empty text, such as a file's path.
+	 */
 	readonly key: string;
 	render(input: PromptInput<Tool>, context: Context): string | undefined | Promise<string | undefined>;
 	/** Default true: wrap the text as `<key>\n...\n</key>`. */
@@ -492,12 +566,34 @@ export type HookRegistration = { readonly task: string; readonly handlers: objec
 
 /** Built by `wrapTool()` and `wrapSection()`; targets a tool name or a section key. Wrappers are pure. */
 export type Wrap<Tool extends ToolRegistration = ToolRegistration> =
-	| { readonly tool: string; wrap(tool: Tool): Tool }
-	| { readonly section: string; wrap(section: PromptSection<Tool>): PromptSection<Tool> };
+	| { readonly kind: "tool"; readonly tool: string; wrap(tool: Tool): Tool }
+	| { readonly kind: "section"; readonly section: string; wrap(section: PromptSection<Tool>): PromptSection<Tool> };
 
 /** Named bundle of code; installed in a registry and selected by conversations by name. */
+/**
+ * A named group of tools for code mode: the extension that brings the tools declares it. `description` is one line,
+ * shown in the `codemode` prompt section; `instructions` is the longer how-to, returned only by `describeNamespace()`;
+ * `searchTools()` searches both. `pending`: its tools may still arrive (an MCP server connecting). A script may call
+ * `<name>__<tool>` before it is registered (`executeTool()`'s `namespace`): the nested call waits for it, a minute at
+ * most, and runs once it is there; once the namespace is no longer pending (the first declaration of its name decides),
+ * a tool still missing fails as unavailable. The namespace's tools must be named `<name>__<tool>`.
+ */
+export type ToolNamespace = {
+	readonly name: string;
+	readonly description: string;
+	readonly instructions?: string;
+	readonly pending?: boolean;
+};
+
 export interface Extension<Tool extends ToolRegistration = ToolRegistration> {
 	readonly name: string;
+	/**
+	 * The code-mode namespace of this extension's tools (a tool named by several extensions belongs to the first). The
+	 * `codemode` section lists it while the extension is selected, also before it has any tools.
+	 */
+	readonly namespace?: ToolNamespace;
+	/** Namespaces it declares besides its own and its tools', such as those of MCP servers whose tools are not there yet. */
+	readonly namespaces?: readonly ToolNamespace[];
 	readonly tools?: readonly Tool[];
 	readonly sections?: readonly PromptSection<Tool>[];
 	readonly hooks?: readonly HookRegistration[];
@@ -785,9 +881,9 @@ export type HarnessOptions<Tool extends ToolRegistration = ToolRegistration> = {
 	readonly models: Models | (() => Models);
 	/**
 	 * How model requests identify the app to providers, merged field by field over `DEFAULT_HARNESS_IDENTITY`
-	 * (`{ attribution: PI_ATTRIBUTION }`, provider attribution to pi). It applies to every request through the Harness's
-	 * models, including hooks and tools, and overrides the identity the `Models` was created with; a request's own
-	 * `identity` overrides it. Pass `{ attribution: null }` to send no attribution headers.
+	 * (`{ attribution: PI_ATTRIBUTION, client: "pi-durable" }`, provider attribution to pi). It applies to every request
+	 * through the Harness's models, including hooks and tools, and overrides the identity the `Models` was created with;
+	 * a request's own `identity` overrides it. Pass `{ attribution: null }` to send no attribution headers.
 	 */
 	readonly identity?: ClientIdentity;
 	readonly registry: RegistryReader<Tool>;
@@ -922,7 +1018,7 @@ export interface Conversation {
 	 * they wait for the commit holding the line. Its `pi.durable.submit` span covers the admission only, so its `result`
 	 * is provisional. Throws for a transaction of another Session.
 	 */
-	submit(tx: Tx, submission: SubmissionDraft): Promise<SubmissionId>;
+	admit(tx: Tx, submission: SubmissionDraft): Promise<SubmissionId>;
 	/**
 	 * Admit a write of a `pi.reset` entry that starts a new context, carrying `handoff` as a user message when given.
 	 * Resolves after admission; while busy, it is placed at the next boundary.
@@ -951,9 +1047,10 @@ export interface Conversation {
 	fork(at: EntryId, options: ConversationCreateOptions, context: Context): Promise<Conversation>;
 	/**
 	 * Withdraw queued inputs (queued writes stay), mark every live non-background task of the ordinary ownership scope,
-	 * signal them, and resolve once the scope is idle. Background subtrees survive unless `background` is set.
+	 * signal them, and resolve once the scope is idle, with the inputs it withdrew. Background subtrees survive unless
+	 * `background` is set.
 	 */
-	abort(context: Context, options?: ConversationAbortOptions): Promise<void>;
+	abort(context: Context, options?: ConversationAbortOptions): Promise<ConversationAbortResult>;
 	/**
 	 * Resolve when the ordinary ownership scope has no live non-background task: this conversation and the conversations
 	 * owned, transitively, by its non-background tasks.
@@ -1055,6 +1152,8 @@ export interface HookApi extends DocumentReader {
 	readonly conversationId: ConversationId;
 	/** The current `HarnessOptions.models`, read at each access. */
 	readonly models: Models;
+	/** The conversation's agent as the asking task's phase resolved it, as `TaskRuntime.agent()`. */
+	agent(context: Context): Promise<Agent>;
 	memo<T extends JsonValue>(name: string, context: Context): Promise<T | undefined>;
 	memo<T extends JsonValue>(name: string, candidate: T, context: Context): Promise<T>;
 	/** A signal key's committed state in the asking task, as `TaskRuntime.readSignal()`. */
@@ -1097,7 +1196,7 @@ export interface GenerationHooks {
 	/** Every terminal provider message, before classification. */
 	afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
 	/**
-	 * A final answer; the first result wins. `continue` appends a user message and continues the run. `tasks` decide
+	 * A final answer; the first result wins. Kind `continue` appends a user message and continues the run. `tasks` decide
 	 * whether the answer stands (spec suspendable §6): the answer is appended, the run's inputs stay open
 	 * (`LiveRun.yield`), the tasks run as the generation's children, and the first in creation order that completes with
 	 * a `YieldDecision` holding `continue` provides the continuation; without one the run ends with the answer.
@@ -1106,7 +1205,10 @@ export interface GenerationHooks {
 		answer: AssistantMessage,
 		api: HookApi,
 		context: Context,
-	): HookResult<{ readonly continue: UserInput } | { readonly tasks: readonly HookTask[] }>;
+	): HookResult<
+		| { readonly kind: "continue"; readonly continue: UserInput }
+		| { readonly kind: "tasks"; readonly tasks: readonly HookTask[] }
+	>;
 	/**
 	 * After every tool of the round is terminal; `results` are the round's result entries in call order. Requested tasks
 	 * of every hook, concatenated in extension order, run as the generation's children before the round ends; one that
@@ -1127,6 +1229,13 @@ export interface GenerationHooks {
 	 * again; once created, never again for this run.
 	 */
 	afterRun(run: RunSummary, api: HookApi, context: Context): HookResult<{ readonly tasks: readonly HookTask[] }>;
+	/**
+	 * Observe-only: every run's end, however it ended, once, after the commit that ended it (spec §8.8). Called by no
+	 * task, one microtask after that commit's publication, before any later commit is published; never awaited, its
+	 * result ignored, a throw or rejection reported. A process that stops before the call makes no call, and no later
+	 * process makes it.
+	 */
+	onRunEnd(end: RunEnd, api: RunEndApi, context: Context): void | Promise<void>;
 }
 
 /** How a run ended, for `afterRun` hooks. Read the run's history with `api.entries({ minEntryId: first, maxEntryId: last })`. */
@@ -1143,6 +1252,66 @@ export type RunSummary = {
 	/** The run's last entry: the answer; for a `terminate` round its newest result, or the reset of its handoff. */
 	readonly last: EntryId;
 };
+
+/**
+ * How a run ended, for `onRunEnd` hooks: with an answer (its inputs settled `done`), or without one (settled
+ * `unanswered`, as `pi.live.runFailure` records it). Read the run's history with
+ * `api.entries({ minEntryId: first, maxEntryId: last })`.
+ */
+export type RunEnd =
+	| (RunSummary & {
+			readonly kind: "answered";
+			/** The generation whose commit ended the run; unique per run end. */
+			readonly taskId: TaskId;
+			/**
+			 * Set when the tasks the run waited for after it answered (its `onYield` or `afterRun` tasks) did not finish:
+			 * the run was aborted, its task faulted or was orphaned, or that phase was cut off `settings.restartLimit` times.
+			 */
+			readonly cut?: RunCut;
+	  })
+	| {
+			readonly kind: "unanswered";
+			/** `pi.live.runFailure.reason`. */
+			readonly reason: RunFailureReason;
+			/** `pi.live.runFailure.detail`. */
+			readonly detail?: string;
+			/** The generation whose commit ended the run; unique per run end. */
+			readonly taskId: TaskId;
+			/** The run's first entry (`LiveRun.first`); absent for a run that has none, such as a continue with nothing to answer. */
+			readonly first?: EntryId;
+			/**
+			 * The conversation's newest entry when the run ended: with what the ending commit appended for the run (an error
+			 * answer, a converted partial, aborted results), without what it placed for a later run. Absent only in a
+			 * conversation without entries.
+			 */
+			readonly last?: EntryId;
+	  };
+
+/** How the after-answer tasks of a run that answered were cut short (`RunEnd.cut`). */
+export type RunCut = "aborted" | "faulted" | "orphaned" | "restart_limit";
+
+/**
+ * What an `onRunEnd` hook may use: committed reads of the run's conversation. No task runs the hook, so it has no task
+ * ID, memos, or signals.
+ */
+export interface RunEndApi extends DocumentReader {
+	readonly conversationId: ConversationId;
+	/** The current `HarnessOptions.models`, read at each access. */
+	readonly models: Models;
+	/** The Harness clock. */
+	now(): number;
+	/** A committed entry visible from the conversation, as `HookApi.entry()`. */
+	entry(id: EntryId, context: Context): Promise<EntryRecord | undefined>;
+	/** Undefined when the entry is absent, not visible, or has another kind. */
+	entry<D extends JsonValue>(token: Entry<D>, id: EntryId, context: Context): Promise<TypedEntry<D> | undefined>;
+	/** Committed raw history of the conversation, as `HookApi.entries()`. */
+	entries(
+		query: Omit<EntryQuery, "conversationId">,
+		limit: number,
+		cursor: Cursor | undefined,
+		context: Context,
+	): Promise<Page<EntryRecord, Cursor>>;
+}
 
 /** A task a hook (`afterTools`, `onYield`, `afterRun`) asks for, built by `hookTask()`. */
 export type HookTask = { readonly task: AnyTask; readonly input: JsonValue };
@@ -1215,5 +1384,5 @@ export interface CompactionHooks {
 		},
 		api: HookApi,
 		context: Context,
-	): HookResult<{ readonly decline: true } | { readonly summary: string }>;
+	): HookResult<{ readonly kind: "decline" } | { readonly kind: "summary"; readonly summary: string }>;
 }

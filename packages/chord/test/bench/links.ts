@@ -1,7 +1,7 @@
 // Light benchmarks of remote objects over one memory link (slices 3a, 3b), per codec side by side: wire bytes per
 // message; compute (encode and decode time per message, commit-to-frame end to end); memory (heap allocated per message
 // while encoding and decoding, retained per hold); drops (3b: reconnects re-holding 1 and 100 references, 1,000 calls
-// parked while the link is down). Payloads are modelled on p2: a notes list, a 500 KB conversation document, a reply
+// parked while the link is down). Payloads are modelled on a chat app: a notes list, a 500 KB conversation document, a reply
 // streamed token by token, calls with and without bytes.
 // Run by hand from packages/chord (not in CI):
 //   node --conditions=source --experimental-strip-types --expose-gc test/bench/links.ts
@@ -9,7 +9,7 @@ import { GCProfiler } from "node:v8";
 import { InMemoryTelemetryContext } from "@earendil-works/pi-telemetry";
 import { BACKGROUND_CONTEXT, type Context, withTelemetry } from "../../src/context/index.ts";
 import { arr, bytes, hostKind, int, local, method, obj, remote, str } from "../../src/contracts/index.ts";
-import { defineState } from "../../src/documents/index.ts";
+import { defineDocument } from "../../src/documents/index.ts";
 import { createHost, defineFacet, type Host, type RefState } from "../../src/host/index.ts";
 import { type Codec, type Link, memoryLinkPair } from "../../src/link/index.ts";
 import { binaryCodec, type Message, textCodec } from "../../src/link/internal.ts";
@@ -40,7 +40,7 @@ const View = remote("bench.view", {
 	version: 1,
 	params: { name: str() },
 	hostAddress: () => Server(),
-	variants: { owner: { state: { doc: Shape } } },
+	state: { doc: Shape },
 });
 
 /** A file service: a call with a small argument, and one with bytes. */
@@ -48,19 +48,17 @@ const Files = remote("bench.files", {
 	version: 1,
 	params: {},
 	hostAddress: () => Server(),
-	variants: {
-		owner: { methods: { ping: method(obj({ n: int() }), int()), put: method(obj({ data: bytes() }), int()) } },
-	},
+	methods: { ping: method(obj({ n: int() }), int()), put: method(obj({ data: bytes() }), int()) },
 });
 
-const Doc = defineState("doc", { schema: Shape, version: 1, initial: () => ({ entries: [] }) });
+const Doc = defineDocument("doc", { schema: Shape, version: 1, initial: () => ({ entries: [] }) });
 
 /** The `n` of every `ping` in the order the provider ran them. */
 const pings: number[] = [];
 
 const facet = defineFacet<P>((host) => {
 	host.serve(Store, (_, self) => {
-		const doc = self.state(Doc);
+		const doc = self.document(Doc);
 		const change = (
 			fn: (draft: { entries: { id: number; text: string; author: string; at: number }[] }) => void,
 			ctx: Context,
@@ -79,19 +77,13 @@ const facet = defineFacet<P>((host) => {
 				}, ctx),
 		};
 	});
-	host.serve(View, ({ name }, _principal, self) => ({
-		variant: "owner",
-		members: { doc: self.get(Store, { name }).doc },
-	}));
+	host.serve(View, ({ name }, _principal, self) => ({ doc: self.get(Store, { name }).doc }));
 	host.serve(Files, () => ({
-		variant: "owner",
-		members: {
-			ping: async ({ n }) => {
-				pings.push(n);
-				return n + 1;
-			},
-			put: async ({ data }) => data.byteLength,
+		ping: async ({ n }) => {
+			pings.push(n);
+			return n + 1;
 		},
+		put: async ({ data }) => data.byteLength,
 	}));
 });
 

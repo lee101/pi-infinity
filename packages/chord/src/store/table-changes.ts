@@ -4,8 +4,12 @@
 
 import type { Context } from "../context/index.ts";
 import { invalid } from "../data/internal.ts";
+import type { SqliteValue } from "../sqlite/index.ts";
+import type { TableCache } from "./cache.ts";
+import { stageChangedKeys } from "./cache-step.ts";
 import { applySet, type EvaluatedRow } from "./evaluate.ts";
 import { compileSet, compileWhere, type SetNode } from "./expression.ts";
+import type { Change } from "./skip.ts";
 import type { StagedWrite } from "./step.ts";
 import type { TableHandle } from "./table-handle.ts";
 import {
@@ -32,6 +36,8 @@ export class TableChanges {
 	readonly handle: TableHandle;
 	readonly #staged: StagedWrite[];
 	readonly #byKey = new Map<string, KeyWrite[]>();
+	/** The columns each bulk write assigned (`undefined`: a `deleteWhere`), for `changes`. */
+	readonly #bulks: (readonly string[] | undefined)[] = [];
 	/** An `updateWhere` or `deleteWhere` was staged: `get` is refused from then on (W10). */
 	#bulk = false;
 
@@ -85,9 +91,13 @@ export class TableChanges {
 		const compiled = this.#set(set, "updateWhere");
 		const versions = jsonVersions(this.handle.definition, compiled);
 		const statement = sql.updateWhere(condition, compiled, versions);
+		const assigned = Object.keys(compiled);
+		// A cache of the table needs the keys it changes, selected right before it runs (ERNDL-1354).
+		this.#staged.push(stageChangedKeys(sql.table, definition.key, condition, assigned));
 		this.#staged.push(
 			stageUpdateWhere(statement, sql.table, condition, compiled, recordedVersions(compiled, versions)),
 		);
+		this.#bulks.push(assigned);
 		this.#bulk = true;
 	}
 
@@ -99,7 +109,9 @@ export class TableChanges {
 			typeof where === "function" ? where(definition.refs) : where,
 			"deleteWhere",
 		);
+		this.#staged.push(stageChangedKeys(sql.table, definition.key, condition, undefined));
 		this.#staged.push(stageDeleteWhere(sql.deleteWhere(condition), sql.table, condition));
+		this.#bulks.push(undefined);
 		this.#bulk = true;
 	}
 
@@ -134,6 +146,40 @@ export class TableChanges {
 			if (row !== undefined && write.kind === "update") row = applySet(write.set, row, definition.name);
 		}
 		return row === undefined ? undefined : definition.rows.addressed(row);
+	}
+
+	/**
+	 * Its writes as the skip test of the store's reads takes them (slice 14 §3.3). Built when a commit step found a
+	 * read over the table, from what the overlay keeps anyway: a table nothing reads costs its writes nothing more.
+	 */
+	changes(): Change[] {
+		const { definition, sql } = this.handle;
+		const table = sql.table;
+		const changes: Change[] = this.#bulks.map((assigned) => ({ table, kind: "bulk", assigned }));
+		for (const [id, writes] of this.#byKey) {
+			// A key's identity is the JSON of its values in key order (`EncodedKey.id`).
+			const values = JSON.parse(id) as SqliteValue[];
+			const key = Object.fromEntries(definition.key.map((name, index) => [name, values[index]!]));
+			for (const write of writes) {
+				const assigned = write.kind === "update" ? Object.keys(write.set) : undefined;
+				changes.push({ table, kind: write.kind, key, assigned });
+			}
+		}
+		return changes;
+	}
+
+	/**
+	 * Adds the keys whose writes can change `cache`'s rows to `keys` (a step's changed keys, by identity): every key
+	 * written but those only updated in columns the cache neither caches nor names in its `where` (ERNDL-1354,
+	 * ERNDL-1390).
+	 */
+	addChangedKeys(cache: TableCache, keys: Map<string, readonly SqliteValue[]>): void {
+		for (const [id, writes] of this.#byKey) {
+			if (keys.has(id)) continue;
+			if (writes.every((write) => write.kind === "update" && !cache.caches(Object.keys(write.set)))) continue;
+			// A key's identity is the JSON of its values in key order (`EncodedKey.id`).
+			keys.set(id, JSON.parse(id) as SqliteValue[]);
+		}
 	}
 
 	#set(set: unknown, what: string): SetNode {

@@ -166,8 +166,9 @@ export type HostCallback = "now" | "settings" | "registry" | "env" | "models" | 
  *   or replaced by one that cannot take over its state: older than the task (`task_too_old`), or newer without a
  *   `migrate` (`migration_failed`).
  * - `task_error`: the task's own `runtime.report()`, or a failure in running it.
- * - `extension_error`: a hook, a section, a wrapper, or a tool's invalid structured output; with the task that ran it,
- *   or, outside a task, the conversation whose agent was resolved.
+ * - `extension_error`: a hook, a section, a wrapper, a tool's invalid structured output, or a nested call's subject a
+ *   tool's `subject()` failed to give; with the task that ran it, or, outside a task, the conversation whose agent was
+ *   resolved.
  * - `host_error`: a host callback threw; with the task that called it, if one did.
  * - `listener_error`: a commit, close, watch, view, or document listener threw.
  */
@@ -1352,14 +1353,22 @@ export interface Session extends DocumentObserver {
 	): Promise<Readonly<T> | undefined>;
 }
 
-/** What `Storage.commit()` stored: the number of durable batches, and why the next one was refused, if one was. */
-export type CommitResult = { readonly stored: number; readonly refused?: unknown };
+/**
+ * What `Storage.commit()` stored: the number of durable batches (`stored`: every one), and, when one was refused
+ * (`refused`), why.
+ */
+export type CommitResult =
+	| { readonly kind: "stored"; readonly stored: number }
+	| { readonly kind: "refused"; readonly stored: number; readonly refused: unknown };
 
 /**
  * Atomic persistence boundary for Session records.
  *
  * Storage trusts the owning Session to supply semantically valid records, references,
- * ancestry, and transitions. Implementations enforce atomicity, global ID ownership,
+ * ancestry, and transitions. Task kinds, request IDs, document kinds and keys, written or read,
+ * are well-formed text without NUL, and request IDs and document keys are not empty (the Session
+ * checks them where they come in, `identityProblem`), so backends keep them as plain text.
+ * Implementations enforce atomicity, global ID ownership,
  * immutable conversation/entry creation, document record consistency, and detached values;
  * Session serializes commits.
  *

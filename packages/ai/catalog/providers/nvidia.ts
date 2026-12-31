@@ -2,26 +2,7 @@ import { defineProvider, modelsDevModels } from "../define.ts";
 import { NVIDIA_BASE_URL, normalizeNvidiaModelId } from "../sources/index.ts";
 
 // Listed by NIM but unusable through pi (no tool calls, broken streaming, or retired).
-const UNSUPPORTED_MODEL_IDS = new Set([
-	"abacusai/dracarys-llama-3.1-70b-instruct",
-	"bytedance/seed-oss-36b-instruct",
-	"deepseek-ai/deepseek-v4-flash",
-	"deepseek-ai/deepseek-v4-pro",
-	"google/gemma-2-2b-it",
-	"google/gemma-3n-e2b-it",
-	"google/gemma-3n-e4b-it",
-	"google/gemma-4-31b-it",
-	"meta/llama-3.2-1b-instruct",
-	"meta/llama-4-maverick-17b-128e-instruct",
-	"microsoft/phi-4-mini-instruct",
-	"minimaxai/minimax-m2.7",
-	"mistralai/mistral-nemotron",
-	"nvidia/nemotron-mini-4b-instruct",
-	"qwen/qwen3-next-80b-a3b-instruct",
-	"qwen/qwen3.5-397b-a17b",
-	"sarvamai/sarvam-m",
-	"upstage/solar-10.7b-instruct",
-]);
+const UNSUPPORTED_MODEL_IDS = new Set(["mistralai/mistral-nemotron", "sarvamai/sarvam-m"]);
 
 export default defineProvider({
 	id: "nvidia",
@@ -34,7 +15,6 @@ export default defineProvider({
 			headers: { "NVCF-POLL-SECONDS": "3600" },
 			compat: {
 				supportsStore: false,
-				supportsDeveloperRole: false,
 				supportsReasoningEffort: false,
 				maxTokensField: "max_tokens",
 				supportsStrictMode: false,
@@ -55,7 +35,6 @@ export default defineProvider({
 	compat: {
 		"openai-completions": {
 			supportsStore: false,
-			supportsDeveloperRole: false,
 			supportsReasoningEffort: false,
 			maxTokensField: "max_tokens",
 			supportsLongCacheRetention: false,

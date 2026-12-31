@@ -1,11 +1,14 @@
-import { resetCapabilitiesCache, setCapabilities } from "@earendil-works/pi-tui";
-import { afterEach, describe, expect, it } from "vitest";
+import { Marked, resetCapabilitiesCache, setCapabilities } from "@earendil-works/pi-tui";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MarkdownTransformContext } from "../src/core/extensions/types.ts";
 import type { MermaidRenderingMode } from "../src/core/settings-manager.ts";
 import { createMermaidMarkdownTransformer } from "../src/modes/interactive/components/mermaid.ts";
 import type { Theme } from "../src/modes/interactive/theme/theme.ts";
 
-afterEach(() => resetCapabilitiesCache());
+afterEach(() => {
+	resetCapabilitiesCache();
+	vi.restoreAllMocks();
+});
 
 interface TransformOptions {
 	maxWidth?: number;
@@ -28,6 +31,19 @@ function transformMermaid(markdown: string, options: TransformOptions = {}): str
 }
 
 describe("Mermaid rendering", () => {
+	it("does not lex text that cannot contain a Mermaid block", () => {
+		const lexer = vi.spyOn(Marked.prototype, "lexer");
+		const markdown = "Some answer\n\n```ts\nconst a = 1;\n```\n";
+
+		expect(transformMermaid(markdown, { isStreaming: true })).toBe(markdown);
+		expect(lexer).not.toHaveBeenCalled();
+
+		// The fence language is matched case-insensitively, so is the check.
+		const upper = "```MERMAID\nflowchart LR\n  A[Start] --> B[Done]\n```";
+		expect(transformMermaid(upper)).toContain("│ Start ├───▶│ Done │");
+		expect(lexer).toHaveBeenCalled();
+	});
+
 	it("replaces Mermaid code blocks with Unicode diagrams", () => {
 		const markdown = "Before\n\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\nAfter";
 		const rendered = transformMermaid(markdown);
@@ -40,12 +56,25 @@ describe("Mermaid rendering", () => {
 		expect(rendered).toContain("After");
 	});
 
-	it("leaves unsupported and oversized diagrams unchanged", () => {
+	it("leaves unsupported diagrams unchanged and explains oversized ones", () => {
 		const unsupported = "```mermaid\ngantt\n  title Plan\n```";
 		const oversized = "```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```";
 
 		expect(transformMermaid(unsupported)).toBe(unsupported);
-		expect(transformMermaid(oversized, { maxWidth: 10 })).toBe(oversized);
+		expect(transformMermaid(oversized, { maxWidth: 10, isStreaming: true })).toBe(oversized);
+		const narrow = transformMermaid(oversized, { maxWidth: 10 });
+		expect(narrow).toContain(oversized);
+		expect(narrow).toContain("```\n`Mermaid diagram not rendered: needs 21 columns, 10 available`");
+	});
+
+	it("reports warnings instead of width when an oversized diagram also has warnings", () => {
+		const invalid = "```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n  C-->\n```";
+
+		const narrow = transformMermaid(invalid, { maxWidth: 10 });
+		expect(narrow).toContain(invalid);
+		expect(narrow).toContain("Mermaid diagram not rendered: dropped, link has no target");
+		expect(narrow).not.toContain("columns");
+		expect(transformMermaid(invalid, { maxWidth: 10, isStreaming: true })).toBe(invalid);
 	});
 
 	it("renders diagram types added by lovely-mermaid", () => {

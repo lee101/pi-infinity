@@ -10,12 +10,13 @@ import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 import { BACKGROUND_CONTEXT, type Context, withAbortSignal } from "../context/index.ts";
 import type { Principal } from "../data/index.ts";
 import { createHost, type Host, type HostError, type PluginFacet, type PluginFailure } from "../host/index.ts";
-import type { Link } from "../link/index.ts";
+import type { Link, PartLimits } from "../link/index.ts";
 import { type ConnectionState, keepConnected, type LoopEnvironment, type SocketEvents } from "./connection.ts";
 import type { MessagesReport } from "./language.ts";
 import { LoadedFacets, type SetEntry } from "./loaded.ts";
 import { type ClientModules, evaluateRegistered, type RegisteredScript } from "./registered.ts";
-import type { ScriptEntry, ScriptSet, ScriptsContract } from "./scripts.ts";
+import { applying } from "./reloads.ts";
+import type { ScriptEntry, ScriptSet, ScriptsContract, ScriptsState } from "./scripts.ts";
 
 /**
  * What a client reports: its host's errors, plugins left out at a load or kept old at a reload, a failed update, a
@@ -41,7 +42,10 @@ export type ClientOptions<P extends Principal> = {
 	readonly scripts: ScriptsContract;
 	/** The hash of the base bundle this client runs. */
 	readonly base: string;
-	/** The plugin scripts it started with (the combined file's), in any order. */
+	/**
+	 * The plugin scripts it started with (the combined file's), in any order: evaluated once, kept by nothing of the
+	 * client's (a running plugin's script is the running map's, a replaced one is gone with its generation).
+	 */
 	readonly initial: readonly RegisteredScript[];
 	/** The modules its plugin scripts import, by specifier. */
 	readonly modules: ClientModules;
@@ -49,16 +53,18 @@ export type ClientOptions<P extends Principal> = {
 	readonly core: readonly PluginFacet<P>[];
 	/** Opens one socket to the server and its link; the socket reports to `events`. */
 	readonly open: (events: SocketEvents) => Link;
+	/** The limits per part of what arrives from the server (default: an untrusted link's, 16 MiB on the wire). */
+	readonly limits?: PartLimits;
 	/** Fetches a plugin's script of a set (at its `url`), which registers itself. */
 	readonly fetchScript: (entry: ScriptEntry) => Promise<RegisteredScript>;
 	/**
-	 * The server's current base bundle hash, asked before each reconnect (`undefined`: unknown, try again): another one
-	 * means this client is outdated (a new protocol comes with a new base bundle).
+	 * The server's current base bundle hash, asked at each reconnect beside the next attempt (`undefined`: unknown, try
+	 * again): another one means this client is outdated (a new protocol comes with a new base bundle).
 	 */
 	readonly serverBase: () => Promise<string | undefined>;
 	/** This client's code is outdated: the app starts it over (a page reloads); the loop has stopped. */
 	readonly outdated: () => void;
-	/** Asked before each reconnect; `false` stops the loop (a guest's ended share). */
+	/** Asked at each reconnect, beside the next attempt; `false` stops the loop (a guest's ended share). */
 	readonly canRetry?: () => Promise<boolean>;
 	readonly onConnection?: (state: ConnectionState) => void;
 	/** The plugins' stylesheets (a page's; a terminal has none). */
@@ -69,6 +75,11 @@ export type ClientOptions<P extends Principal> = {
 	 * first span, after the host was made).
 	 */
 	readonly telemetry?: (incarnation: () => string) => TelemetryContext;
+	/**
+	 * Whether the client follows the scripts object (new sets applied, another base `outdated`, the server's base asked
+	 * at each reconnect): yes by default; `false` for a static client (a page built offline and served elsewhere).
+	 */
+	readonly follow?: boolean;
 	readonly onError: (error: ClientError) => void;
 };
 
@@ -91,50 +102,87 @@ export type ClientStyles = {
 	settle(set: ScriptSet, kept: ReadonlySet<string>): void;
 };
 
+/** What a running client keeps of its options: all but the initial scripts. */
+type RunningOptions<P extends Principal> = Omit<ClientOptions<P>, "initial">;
+
 /** A running client: its host, once its plugins are loaded, and its stop. */
 export type Client<P extends Principal> = { readonly host: Host<P>; stop(context: Context): Promise<void> };
 
-/** Starts a client: its host loaded with the initial scripts, its link kept, its plugins kept current. */
+/**
+ * Starts a client: its host loaded with the initial scripts, its link kept, its plugins kept current from the scripts
+ * object once the server answers (resolving before: a client starts offline).
+ */
 export async function startClient<P extends Principal>(options: ClientOptions<P>): Promise<Client<P>> {
+	// The initial scripts split off first: no closure made here (the host's `onError`, the loop, the updates) keeps
+	// them, so a replaced plugin's first script goes with its generation.
+	const { initial, ...running } = options;
 	const context = BACKGROUND_CONTEXT;
 	let made: Host<P> | undefined;
 	// Read at the first span, which starts once the host exists (in its load at the earliest).
-	const telemetry = options.telemetry?.(() => made!.incarnation);
-	const host = createHost<P>({ telemetry, onError: (error) => options.onError({ kind: "host", error }) });
+	const telemetry = running.telemetry?.(() => made!.incarnation);
+	const host = createHost<P>({ telemetry, onError: (error) => running.onError({ kind: "host", error }) });
 	made = host;
-	const entries = options.initial.map((script) => entryOf(script, options.modules));
-	const { loaded, report } = await LoadedFacets.load(host, options.core, entries, context);
-	if (report.failed.length > 0) options.onError({ kind: "plugins", failed: report.failed });
-	const updates = new Updates(host, loaded, new Set(report.failed.map(({ plugin }) => plugin)), options);
-	const loop = connect(host, options, (state) => {
+	const entries = initial.map((script) => entryOf(script, running.modules));
+	const { loaded, report } = await LoadedFacets.load(host, running.core, entries, context);
+	if (report.failed.length > 0) running.onError({ kind: "plugins", failed: report.failed });
+	// A static client asks no base (it never learns it is outdated) and applies nothing: no updates.
+	if (running.follow === false) {
+		const loop = connect(
+			host,
+			running,
+			async () => undefined,
+			() => {},
+		);
+		return { host, stop: (ctx) => stopClient(host, loop, undefined, ctx) };
+	}
+	const left = new Set(report.failed.map(({ plugin }) => plugin));
+	const updates = new Updates(
+		host,
+		loaded,
+		initial.filter(({ plugin }) => !left.has(plugin)),
+		running,
+	);
+	const loop = connect(host, running, running.serverBase, (state) => {
 		if (state === "connected") updates.reconnected(context);
 	});
-	await updates.follow(context);
-	return {
-		host,
-		stop: async (ctx) => {
-			loop.stop();
-			await updates.stop();
-			await host.close(ctx);
-		},
-	};
+	// In the background: the scripts object is the server's, and a client starts (a page renders) without it, offline too.
+	void updates.follow(context).catch((error: unknown) => running.onError({ kind: "update_failed", error }));
+	return { host, stop: (ctx) => stopClient(host, loop, updates, ctx) };
+}
+
+/** Stops a client: its loop, its updates (none for a static client), then its host. */
+async function stopClient<P extends Principal>(
+	host: Host<P>,
+	loop: { stop(): void },
+	updates: Updates<P> | undefined,
+	context: Context,
+): Promise<void> {
+	loop.stop();
+	await updates?.stop();
+	await host.close(context);
 }
 
 /**
- * Keeps `host`'s parent link to the server, asking `serverBase` and `canRetry` before every reconnect; `onState` hears
+ * Keeps `host`'s parent link to the server, asking `serverBase` and `canRetry` at every reconnect; `onState` hears
  * each state after the app's `onConnection`.
  */
 function connect<P extends Principal>(
 	host: Host<P>,
-	options: ClientOptions<P>,
+	options: RunningOptions<P>,
+	serverBase: () => Promise<string | undefined>,
 	onState: (state: ConnectionState) => void,
 ): { stop(): void } {
-	return keepConnected({
+	const loop = keepConnected({
 		open: (events) => {
 			// The loop and the host both follow the link's close; a link has one close listener.
 			const link = new SharedClose(options.open(events));
 			// A client's parent is the server; the principal only labels the link (a client serves no remote types).
-			host.connect(link, { principal: { kind: "server" } as unknown as P }, BACKGROUND_CONTEXT);
+			const principal = { kind: "server" } as unknown as P;
+			host.connect(
+				link,
+				options.limits === undefined ? { principal } : { principal, limits: options.limits },
+				BACKGROUND_CONTEXT,
+			);
 			return link;
 		},
 		onState: (state) => {
@@ -142,8 +190,10 @@ function connect<P extends Principal>(
 			onState(state);
 		},
 		canRetry: async () => {
-			const base = await options.serverBase();
+			const base = await serverBase();
 			if (base !== undefined && base !== options.base) {
+				// Stopped first, as `outdated` promises: an attempt made meanwhile ends with it.
+				loop.stop();
 				options.outdated();
 				return false;
 			}
@@ -151,6 +201,7 @@ function connect<P extends Principal>(
 		},
 		environment: options.environment,
 	});
+	return loop;
 }
 
 /** A link whose close several follow (the host and the connection loop): each listener added runs once it closes. */
@@ -190,6 +241,8 @@ function entryOf(script: RegisteredScript, modules: ClientModules): SetEntry {
 	return {
 		name: script.plugin,
 		digest: script.digest,
+		// A registered script binds no plugin directory.
+		dir: undefined,
 		prepare: () => {
 			try {
 				return { kind: "facet", facet: evaluateRegistered(script, modules), digest: script.digest };
@@ -216,7 +269,7 @@ const UPDATE_RETRY_MAX_MS = 30_000;
 class Updates<P extends Principal> {
 	readonly #host: Host<P>;
 	readonly #loaded: LoadedFacets;
-	readonly #options: ClientOptions<P>;
+	readonly #options: RunningOptions<P>;
 	/**
 	 * The script each plugin runs, by plugin: a plugin whose new script failed keeps its old one here, so a later set
 	 * with that script (a reconnect's snapshot) tries it again.
@@ -232,27 +285,40 @@ class Updates<P extends Principal> {
 	#retry: { cancel: () => void } | undefined;
 	#pause = 0;
 
-	constructor(host: Host<P>, loaded: LoadedFacets, left: ReadonlySet<string>, options: ClientOptions<P>) {
+	/** `scripts`: the initial scripts the host loaded (not those it left out). */
+	constructor(host: Host<P>, loaded: LoadedFacets, scripts: readonly RegisteredScript[], options: RunningOptions<P>) {
 		this.#host = host;
 		this.#loaded = loaded;
 		this.#options = options;
-		for (const script of options.initial) if (!left.has(script.plugin)) this.#scripts.set(script.plugin, script);
+		for (const script of scripts) this.#scripts.set(script.plugin, script);
 	}
 
-	/** Holds the scripts object and applies every set it shows, the first included (a reconnect's snapshot too). */
+	/**
+	 * Holds the scripts object and applies every set it shows, the first included (a reconnect's snapshot too). While
+	 * the server's surface still builds (a client reconnecting to a restarted server holds that first) there is nothing
+	 * to apply; its first set follows as a frame.
+	 */
 	async follow(context: Context): Promise<void> {
 		const held = this.#host.hold(this.#options.scripts, {}, context);
 		this.#release = () => held.release();
-		const watch = await held.set.watch(withAbortSignal(this.#abort.signal, context));
+		const watch = await held.scripts.watch(withAbortSignal(this.#abort.signal, context));
+		// What was shown when the watch began (a set published before it, while the client started, is no frame).
+		const first = watch.value as ScriptsState;
+		if (first.kind === "built") void this.#take(first.set, context);
 		watch.start(async (call, ctx) => {
 			if (call.kind !== "value") return;
-			const set = call.value as ScriptSet;
-			this.#latest = set;
-			this.#retry?.cancel();
-			this.#retry = undefined;
-			this.#pause = 0;
-			await this.#queue(set, ctx);
+			const state = call.value as ScriptsState;
+			if (state.kind === "built") await this.#take(state.set, ctx);
 		});
+	}
+
+	/** Takes `set` as the newest: a pending retry of an older one is dropped, `set` applied in turn. */
+	#take(set: ScriptSet, context: Context): Promise<void> {
+		this.#latest = set;
+		this.#retry?.cancel();
+		this.#retry = undefined;
+		this.#pause = 0;
+		return this.#queue(set, context);
 	}
 
 	/**
@@ -341,7 +407,8 @@ class Updates<P extends Principal> {
 	async #reload(scripts: readonly RegisteredScript[], context: Context): Promise<ReadonlySet<string>> {
 		const options = this.#options;
 		const entries = scripts.map((script) => entryOf(script, options.modules));
-		const report = await this.#loaded.reload(this.#host, entries, context);
+		// The page's reloads move around it: what the UI kept of the code it replaces is let go against them.
+		const report = await applying(this.#host, () => this.#loaded.reload(this.#host, entries, context));
 		const kept = new Set(report.failed.map(({ plugin }) => plugin));
 		const running = new Map<string, RegisteredScript>();
 		for (const script of scripts) {

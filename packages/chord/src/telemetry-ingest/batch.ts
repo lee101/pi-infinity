@@ -113,7 +113,7 @@ export const WorkerBatch = obj({
 	metrics: arr(METRIC, { max: WORKER_BATCH_ROWS }),
 });
 
-/** The server's host kind as the app kit names it. */
+/** The server's host kind. */
 const Server = hostKind("server");
 
 /** The server's telemetry object for pages: any principal's page sends its batches to it, untrusted. */
@@ -121,16 +121,17 @@ export const PageTelemetry = remote("chord.telemetry.page", {
 	version: 1,
 	params: {},
 	hostAddress: () => Server(),
-	variants: { main: { methods: { ingest: method(PageBatch, RECEIPT) } } },
+	methods: { ingest: method(PageBatch, RECEIPT) },
 });
 
 /**
- * The server's telemetry object for workers: `worker` for a worker's principal (its batches written as they are),
- * `other` for everyone else (nothing to call).
+ * The server's telemetry object for workers: the tick `worker`, which gives `ingest`, is granted to a worker's
+ * principal (its batches written as they are), to nobody else.
  */
 export const WorkerTelemetry = remote("chord.telemetry.worker", {
 	version: 1,
 	params: {},
 	hostAddress: () => Server(),
-	variants: { worker: { methods: { ingest: method(WorkerBatch, RECEIPT) } }, other: {} },
+	methods: { ingest: method(WorkerBatch, RECEIPT) },
+	ticks: { worker: { gives: ["ingest"] } },
 });

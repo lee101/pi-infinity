@@ -8,7 +8,7 @@
 import { describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT as context, withCancel } from "../../src/context/index.ts";
 import { arr, int, keyed, local, method, obj, str } from "../../src/contracts/index.ts";
-import { defineState } from "../../src/documents/index.ts";
+import { defineDocument } from "../../src/documents/index.ts";
 import { HostDataGate } from "../../src/host/host-data.ts";
 import { createHost, defineFacet, type FacetHost, type Host, type Reference } from "../../src/host/index.ts";
 import type { ArchivePart } from "../../src/store/archive.ts";
@@ -18,7 +18,7 @@ import { defineTable } from "../../src/store/table.ts";
 import { evolveTable } from "../../src/store/table-evolve.ts";
 import { delivered, framesOf, holdNextCommit, loaded, memoryStore, rejection, Session } from "../support.ts";
 
-const Meta = defineState("meta", {
+const Meta = defineDocument("meta", {
 	schema: obj({ title: str() }),
 	version: 1,
 	initial: () => ({ title: "" }),
@@ -28,7 +28,7 @@ const Meta = defineState("meta", {
 });
 
 /** `Meta` at version 2: an archive of it cannot be read by version 1's code. */
-const MetaV2 = defineState("meta", {
+const MetaV2 = defineDocument("meta", {
 	schema: obj({ title: str() }),
 	version: 2,
 	initial: () => ({ title: "" }),
@@ -103,7 +103,7 @@ function setup(
 ) {
 	return (facet: FacetHost): void => {
 		facet.serve(Board, (_, self) => {
-			const meta = self.state(metaDefinition as typeof Meta);
+			const meta = self.document(metaDefinition as typeof Meta);
 			// Version 2 adds a defaulted column only: version 1's puts and queries fit both.
 			const labels = self.table(labelsDefinition as typeof Labels);
 			const pinned = meta.at(S1);
@@ -256,6 +256,74 @@ describe("live owners", () => {
 	});
 });
 
+describe("a delete limited to one plugin (slice 14 §6, test 16)", () => {
+	/** `setup()` over two plugins: `@test/board` serves the board and its view, `@test/ledger` the ledger. */
+	async function twoPlugins(store: ChordStore) {
+		const only = (names: readonly string[]) =>
+			defineFacet((facet) => {
+				const serve = ((Type: { readonly name: string }, ...rest: unknown[]) => {
+					// The setup serves every type: this plugin takes its own.
+					if (names.includes(Type.name)) (facet.serve as (...args: unknown[]) => void)(Type, ...rest);
+				}) as FacetHost["serve"];
+				setup()({ serve, references: facet.references, principalKey: facet.principalKey });
+			});
+		const h = createHost({ store, onError: () => {} });
+		await h.load(
+			[
+				{ name: "@test/board", facet: only([Board.name, View.name]) },
+				{ name: "@test/ledger", facet: only([Ledger.name]) },
+			],
+			context,
+		);
+		const live = await h.get(Board, {}, context);
+		const ledger = await h.get(Ledger, {}, context);
+		await live.write({ id: "S1", title: "one", labels: ["a"] }, context);
+		await ledger.put("S1", context);
+		return { host: h, board: live, ledger };
+	}
+
+	it("removes that plugin's records and rows of the address in one commit and leaves the others'", async () => {
+		const store = await memoryStore();
+		const { host: h, board: live, ledger } = await twoPlugins(store);
+		const before = store.lastSeq;
+		expect(await h.deleteHostData(S1, context, { plugin: "@test/ledger" })).toEqual({ documents: 0, rows: 1 });
+		expect(store.lastSeq).toBe(before + 1);
+		expect(await ledger.count("S1", context)).toBe(0);
+		// The board's plugin keeps its document and its rows of the address.
+		expect(live.meta.value).toEqual({ title: "one" });
+		expect(live.labels.value.map((row) => row.label)).toEqual(["a"]);
+		await h.close(context);
+	});
+
+	it("runs the reads over its tables again: the owner's live query and pinned key follow in that commit", async () => {
+		const store = await memoryStore();
+		const { host: h, board: live, ledger } = await twoPlugins(store);
+		const frames = framesOf(await live.summary.watch(context));
+		expect(await h.deleteHostData(S1, context, { plugin: "@test/board" })).toEqual({ documents: 1, rows: 1 });
+		await delivered();
+		expect(live.meta.value).toEqual({ title: "" });
+		expect(live.labels.value).toEqual([]);
+		// One frame: the document and the query adopted in the delete's batch.
+		expect(frames.map(([value]) => value)).toEqual([":0"]);
+		expect(await ledger.count("S1", context)).toBe(1);
+		await h.close(context);
+	});
+
+	it("refuses a plugin that is not loaded here, and changes nothing", async () => {
+		const store = await memoryStore();
+		const { host: h, ledger } = await twoPlugins(store);
+		const before = store.lastSeq;
+		expect(await rejection(h.deleteHostData(S1, context, { plugin: "@test/gone" }))).toMatchObject({
+			code: "invalid",
+			reason: "args",
+			message: 'deleteHostData: plugin "@test/gone" is not loaded here',
+		});
+		expect(store.lastSeq).toBe(before);
+		expect(await ledger.count("S1", context)).toBe(1);
+		await h.close(context);
+	});
+});
+
 describe("lifecycle", () => {
 	it("an abort before the commit was admitted writes nothing", async () => {
 		const store = await memoryStore();
@@ -285,10 +353,9 @@ describe("lifecycle", () => {
 		const { host: h, ledger, errors } = await board(store);
 		await h.importHostData(parts, context);
 		await delivered();
-		expect(errors.map((error) => [error.kind, "object" in error ? error.object : undefined])).toContainEqual([
-			"object_failed",
-			"test.board",
-		]);
+		expect(
+			errors.map((error) => [error.kind, error.kind === "object_failed" ? error.object : undefined]),
+		).toContainEqual(["object_failed", "test.board"]);
 		expect(await ledger.count("S1", context)).toBe(1);
 		await h.close(context);
 	});

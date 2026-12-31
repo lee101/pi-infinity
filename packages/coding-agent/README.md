@@ -93,3 +93,7 @@ Read [CONTRIBUTING.md](https://github.com/earendil-works/pi/blob/main/CONTRIBUTI
 ## License
 
 MIT
+
+### Forks and the Google AI Ultra plan sign-in
+
+Google AI Ultra sign-in requires a separately registered Google Desktop OAuth client. Supply `PINF_GOOGLE_CLIENT_ID` and `PINF_GOOGLE_CLIENT_SECRET` at runtime for Pi Infinity and Roam. Without both, this provider is unavailable. The upstream pi registration is not used.

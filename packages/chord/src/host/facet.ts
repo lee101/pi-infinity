@@ -1,22 +1,28 @@
 // Facets (§16): a plugin's setup for one host, typed by the app's principal type. A setup only declares: the types and
-// registries it serves, its contributions to registries (slice 8) and the host's presence lists; it has no documents,
-// routines or natives, so a facet cannot fail after `load`.
+// registries it serves, its contributions to registries (slice 8), the host's presence lists and principal keys; it
+// has no documents, routines or natives, so a facet cannot fail after `load`.
 
-import type { AcceptsTable, Contract } from "../contracts/index.ts";
+import type { Context } from "../context/index.ts";
+import type { AcceptsTable, AdmittedOf, Contract } from "../contracts/index.ts";
 import type { Principal } from "../data/index.ts";
 import type { Contribution, Registry, RegistryProvider } from "../registries/index.ts";
 import type { Watchable } from "../watch.ts";
+import type { Admit } from "./admission.ts";
 import type { Factory } from "./attempt.ts";
 import type { Presence } from "./presence.ts";
 
-/** What a setup serves types and registries with (valid only while the setup runs), and the host's presence lists. */
+/**
+ * What a setup serves types and registries with (valid only while the setup runs), and the host's presence lists and
+ * principal keys.
+ */
 export interface FacetHost<P extends Principal = Principal> {
 	/**
 	 * Serves a type on this host with `factory`; a remote type's factory gets the principal its object is for.
 	 * `options.accepts` maps the older versions it still serves (checked here: a declaration error rejects the load or
-	 * the reload).
+	 * the reload). A remote type whose contract declares an `admission` or ticks takes `options.admit` (required), and
+	 * its factory the admitted value (slice 14 §2.1, slice 15 §1.2).
 	 */
-	serve<C extends Contract>(Type: C, factory: Factory<C, P>, options?: ServeOptions<C>): void;
+	serve<C extends Contract>(Type: C, factory: Factory<C, P>, ...options: ServeArguments<C, P>): void;
 	/**
 	 * Serves registry `R` on this host (its defining plugin's facet, the one provider, D1): `compose` builds the value
 	 * from the table, `accepts` adapts older versions. A second serve of a registry is refused at `load`.
@@ -24,10 +30,30 @@ export interface FacetHost<P extends Principal = Principal> {
 	serve<C, V>(R: Registry<C, V>, provider: RegistryProvider<C, V>): void;
 	/** `host.references(Type)`: the references to objects of `Type` on this host (§19), for factories to derive from. */
 	references<C extends Contract>(Type: C): Watchable<readonly Presence<C, P>[]>;
+	/**
+	 * The principal key of `principal` on this host (`HostOptions.principalKey`, its canonical JSON by default; §4), for
+	 * data kept per principal as remote objects are: valid for the host's life, in factories too.
+	 */
+	principalKey(principal: P, context: Context): string;
 }
 
+/**
+ * `host.serve`'s options argument: required, with `admit`, for a contract that takes an admission (it declares an
+ * `admission` or ticks, slice 15 §1.2, D149); optional otherwise.
+ */
+export type ServeArguments<C extends Contract, P extends Principal = Principal> = [AdmittedOf<C>] extends [never]
+	? [options?: ServeOptions<C, P>]
+	: [options: ServeOptions<C, P> & { readonly admit: Admit<C, P> }];
+
 /** What `host.serve` takes besides the type and the factory. */
-export type ServeOptions<C extends Contract = Contract> = {
+export type ServeOptions<C extends Contract = Contract, P extends Principal = Principal> = {
+	/**
+	 * The type's admission (slice 14 §2.1; remote types whose contract declares an `admission` or ticks, and only those:
+	 * either without the other, or on a `local` type, is a declaration error): run first in every
+	 * attempt, it reads data about the caller and returns a watchable of `allow(value)` or `deny(reason)`; the factory is
+	 * handed the value, with `granted`.
+	 */
+	readonly admit?: Admit<C, P>;
 	/**
 	 * The older versions of `C` this provider still binds, with the mappings their edits need (Q10, `checkAccepts`):
 	 * an older consumer's state members mapped per binding, its calls' arguments and results mapped.
@@ -60,7 +86,7 @@ export type ServedEntry =
 			readonly kind: "type";
 			readonly contract: Contract;
 			readonly factory: ServedFactory;
-			readonly options: ServeOptions;
+			readonly options: ServedOptions;
 	  }
 	| {
 			readonly kind: "registry";
@@ -71,8 +97,11 @@ export type ServedEntry =
 /** A contribution a setup declared. */
 export type FacetContribution = { readonly registry: Registry<unknown, unknown>; readonly value: unknown };
 
-/** A factory as a setup served it, of either kind (the host dispatches on its contract's kind). */
-type ServedFactory = (params: never, principalOrSelf: never, self: never) => unknown;
+/** A factory as a setup served it, of either kind (the host dispatches on its contract's kind and admission). */
+type ServedFactory = (...args: never[]) => unknown;
+
+/** A type's options as a setup served them: its `admit` plugin code staging checks and calls. */
+type ServedOptions = Omit<ServeOptions, "admit"> & { readonly admit?: (...args: never[]) => unknown };
 
 /** A plugin's facet for hosts of the app's principal type `P` (type only: nothing is checked at runtime). */
 export type Facet<P extends Principal> = {
@@ -87,13 +116,13 @@ export function defineFacet<P extends Principal>(setup: (host: FacetHost<P>, sel
 }
 
 /**
- * Runs a facet's setup and returns the types and registries it served and its contributions, in order; `references`
- * is the host's.
+ * Runs a facet's setup and returns the types and registries it served and its contributions, in order; `host` gives
+ * the host's presence lists and principal keys.
  */
 export function setUp<P extends Principal>(
 	name: string,
 	facet: Facet<P>,
-	references: <C extends Contract>(Type: C) => Watchable<readonly Presence<C, P>[]>,
+	host: Pick<FacetHost<P>, "references" | "principalKey">,
 ): { readonly served: readonly ServedEntry[]; readonly contributions: readonly FacetContribution[] } {
 	const served: ServedEntry[] = [];
 	const contributions: FacetContribution[] = [];
@@ -101,8 +130,8 @@ export function setUp<P extends Principal>(
 	const assertOpen = (what: string): void => {
 		if (!open) throw new Error(`${name}: ${what} is valid only in the facet's setup`);
 	};
-	const host: FacetHost<P> = {
-		serve: (Type: Contract | Registry<unknown, unknown>, implementation: unknown, options: ServeOptions = {}) => {
+	const facetHost: FacetHost<P> = {
+		serve: (Type: Contract | Registry<unknown, unknown>, implementation: unknown, options: ServedOptions = {}) => {
 			assertOpen("host.serve");
 			// Served types and registries are dispatched by their kind; a factory matches its own contract, a provider
 			// its own registry.
@@ -116,7 +145,8 @@ export function setUp<P extends Principal>(
 				served.push({ kind: "type", contract: Type, factory: implementation as ServedFactory, options });
 			}
 		},
-		references,
+		references: host.references,
+		principalKey: host.principalKey,
 	};
 	const self: FacetSelf = {
 		contribute: (registry, value) => {
@@ -128,7 +158,7 @@ export function setUp<P extends Principal>(
 		},
 	};
 	try {
-		facet.setup(host, self);
+		facet.setup(facetHost, self);
 	} finally {
 		open = false;
 	}
